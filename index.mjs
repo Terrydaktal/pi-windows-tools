@@ -1304,7 +1304,7 @@ export async function executeWindowsCopy(params, {
   };
 }
 
-export const JOB_ACTIONS = Object.freeze(["status", "output", "wait", "cancel"]);
+export const JOB_ACTIONS = Object.freeze(["status", "output", "wait", "cancel", "list", "prune"]);
 export const MAX_JOB_OUTPUT_BYTES = 8192;
 export const MAX_JOB_WAIT_SECONDS = 60;
 function integerOption(value, fallback, minimum, maximum, name) {
@@ -1331,9 +1331,6 @@ function decodeJobLog(page, offset, maxBytes) {
 
 async function windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess }) {
   const { job_action: action, job_id: jobId } = params;
-  if (!JOB_ACTIONS.includes(action) || typeof jobId !== "string" || !/^pi-[a-f0-9]{12}$/.test(jobId)) {
-    throw new Error("Provide job_action and the job_id returned by a detached Windows run");
-  }
   for (const name of ["script", "script_file", "cwd", "mode", "idle_timeout"]) {
     if (params[name] !== undefined) throw new Error(`${name} cannot be combined with job_action`);
   }
@@ -1341,6 +1338,14 @@ async function windowsJobAction(params, { host, user, port, hostDefaults, signal
     throw new Error("Stream offsets and max_bytes apply to job_action output");
   }
   if (params.wait_timeout !== undefined && action !== "wait") throw new Error("wait_timeout applies to job_action wait");
+  const indexOptions = [params.job_limit, params.job_offset, params.older_than];
+  if (action === "list" || action === "prune") {
+    return windowsJobIndex(params, { host, user, port }, { hostDefaults, signal, spawnProcess });
+  }
+  if (indexOptions.some((value) => value !== undefined)) throw new Error("Job index options apply to list or prune");
+  if (!JOB_ACTIONS.includes(action) || typeof jobId !== "string" || !/^pi-[a-f0-9]{12}$/.test(jobId)) {
+    throw new Error("Provide job_action and the job_id returned by a detached Windows run");
+  }
   const outOffset = integerOption(params.stdout_offset, 0, 0, Number.MAX_SAFE_INTEGER, "stdout_offset");
   const errOffset = integerOption(params.stderr_offset, 0, 0, Number.MAX_SAFE_INTEGER, "stderr_offset");
   const maxBytes = integerOption(params.max_bytes, 2048, 4, MAX_JOB_OUTPUT_BYTES, "max_bytes");
@@ -1378,6 +1383,61 @@ async function windowsJobAction(params, { host, user, port, hostDefaults, signal
   return { text: content.join("\n"), details };
 }
 
+async function windowsJobIndex(params, target, options) {
+  const prune = params.job_action === "prune";
+  const id = params.job_id;
+  if (id !== undefined && (!prune || typeof id !== "string" || !/^pi-[a-f0-9]{12}$/.test(id))) {
+    throw new Error("Only job_action 'prune' accepts an optional job_id when enumerating jobs");
+  }
+  if (prune && params.job_offset !== undefined) throw new Error("job_offset applies to job_action list");
+  if (!prune && params.older_than !== undefined) throw new Error("older_than applies to job_action prune");
+  const limit = integerOption(params.job_limit, 50, 1, 100, "job_limit");
+  const offset = integerOption(params.job_offset, 0, 0, 1000000, "job_offset");
+  const age = integerOption(params.older_than, 7 * 86400, 0, 10 * 365 * 86400, "older_than");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    JOB_STATE,
+    `$stage = ${psSingleQuote(DEFAULT_WINDOWS_STAGE_DIR)}`,
+    `$filter = ${psSingleQuote(id ? `bg-${id}.control.ps1` : "bg-pi-*.control.ps1")}`,
+    "$rows = [Collections.Generic.List[object]]::new()",
+    "if (Test-Path -LiteralPath $stage -PathType Container) {",
+    "  $files = @(Get-ChildItem -LiteralPath $stage -Filter $filter -File | Where-Object { $_.Name -cmatch '^bg-pi-[0-9a-f]{12}\\.control\\.ps1$' } | Sort-Object LastWriteTimeUtc, Name -Descending)",
+    ...(prune ? [`  $cutoff = [DateTime]::UtcNow.AddSeconds(-${age})`] : []),
+    `  foreach ($file in @($files | Select-Object -Skip ${offset}${prune ? "" : ` -First ${limit}`})) {`,
+    "    $base = Join-Path $stage $file.Name.Substring(0, $file.Name.Length - '.control.ps1'.Length)",
+    "    $row = [ordered]@{ job_id = $file.Name.Substring(3, 15); status = 'unknown'; exit_code = $null; created_at = $file.LastWriteTimeUtc.ToString('o') }",
+    "    try {",
+    "      $state = Read-JobState",
+    "      if ($state.process) { $state.process.Dispose() }",
+    "      $row.status = $state.state; $row.exit_code = $state.exit_code",
+    ...(prune ? [
+      "      if ($state.state -notin @('completed','failed','cancelled','lost')) { continue }",
+      '      $members = @("$base.out", "$base.err", "$base.rc", "$base.cancelled", "$base.identity", "$base.spawned", $file.FullName)',
+      "      $recent = $members | Where-Object { [IO.File]::Exists($_) -and [IO.File]::GetLastWriteTimeUtc($_) -gt $cutoff } | Select-Object -First 1",
+      "      if ($recent) { continue }",
+      "      # Remove the launch claim last so a retry cannot race removal of the old runner.",
+      "      foreach ($suffix in @('out','err','ps1.user.ps1','ps1','pid','rc.tmp','identity.tmp','spawned.tmp','control.ps1.tmp','rc','cancelled','identity','spawned','control.ps1','launch')) {",
+      '        $path = "$base.$suffix"',
+      "        if ([IO.File]::Exists($path)) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }",
+      "      }",
+      "      $row.removed = $true",
+    ] : []),
+    "    } catch { $row.error = $_.Exception.Message.Substring(0, [Math]::Min(160, $_.Exception.Message.Length)) }",
+    "    $rows.Add($row)",
+    `    if ($rows.Count -ge ${limit}) { break }`,
+    "  }",
+    "}",
+    "Write-Output ('__PI_JOB_INDEX__' + (ConvertTo-Json -InputObject $rows.ToArray() -Compress -Depth 3))",
+  ].join("\n");
+  const response = await executeWindowsCommand({ ...target, shell: params.shell, timeout: params.timeout, script }, options);
+  const marker = /^__PI_JOB_INDEX__(.*)$/m.exec(response.text);
+  if (!marker) throw new Error("Invalid Windows job index response");
+  const jobs = JSON.parse(marker[1]);
+  const details = { jobs, ...(prune ? { removed: jobs.filter((job) => job.removed).length }
+    : { next_offset: jobs.length === limit ? offset + jobs.length : null }) };
+  return { text: JSON.stringify(details), details };
+}
+
 export async function executeWindowsCommand(params, {
   cwd = process.cwd(),
   signal,
@@ -1396,7 +1456,8 @@ export async function executeWindowsCommand(params, {
   if (params?.job_action !== undefined) {
     return windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess });
   }
-  if ([params?.stdout_offset, params?.stderr_offset, params?.max_bytes, params?.wait_timeout].some((value) => value !== undefined)) {
+  if ([params?.stdout_offset, params?.stderr_offset, params?.max_bytes, params?.wait_timeout,
+    params?.job_limit, params?.job_offset, params?.older_than].some((value) => value !== undefined)) {
     throw new Error("Stream offsets, max_bytes and wait_timeout require a job_action");
   }
 

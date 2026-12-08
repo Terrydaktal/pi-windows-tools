@@ -410,6 +410,10 @@ test("a Windows background job finishes after its launch connection closes", {
   const output = await executeWindowsCommand({ ...job, job_action: "output" }, options);
   assert.match(output.text, /\[stdout\]\nbefore gate\r?\nafter gate/);
   assert.match(output.text, /\[stderr\][\s\S]*expected stderr/);
+  const index = await executeWindowsCommand({ host: liveHost, job_action: "list" }, options);
+  assert.equal(index.details.jobs.find((item) => item.job_id === jobId)?.status, "failed", index.text);
+  const prune = await executeWindowsCommand({ ...job, job_action: "prune", older_than: 0 }, options);
+  assert.equal(prune.details.removed, 1, prune.text);
 });
 
 test("a Windows daemon stays tracked after its script returns and cancel stops the child", {
@@ -424,7 +428,7 @@ test("a Windows daemon stays tracked after its script returns and cancel stops t
   const sleeper = psSingleQuote(encodePowerShellCommand("Start-Sleep -Seconds 30"));
   t.after(async () => {
     await executeWindowsCommand({ ...job, job_action: "cancel" }, options).catch(() => {});
-    await executeWindowsCommand({ ...target, script: `Get-ChildItem -LiteralPath 'C:\\Temp\\pi' -Filter ${psSingleQuote(`bg-${jobId}.*`)} -File | Remove-Item -Force` }, options);
+    await executeWindowsCommand({ ...job, job_action: "prune", older_than: 0 }, options);
   });
   const script = [
     '$exe = (Get-Process -Id $PID).Path',

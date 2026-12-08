@@ -73,6 +73,8 @@ Start a long task with `mode: "background"` or a daemon with `mode: "daemon"`. B
 - `output` returns a page of stdout and stderr. Pass the returned `next_stdout_offset` and `next_stderr_offset` as `stdout_offset` and `stderr_offset` on the next call.
 - `wait` waits up to `wait_timeout` seconds and returns the current state.
 - `cancel` stops the tracked process tree.
+- `list` enumerates jobs on the host, including completed jobs. Omit `job_id` and pass the returned `next_offset` as `job_offset` for the next page. `job_limit` defaults to 50 and caps at 100.
+- `prune` removes terminal job records and their files after seven days by default. Set `older_than` in seconds to change the cutoff, or pass `job_id` to limit cleanup to one job. Cleanup runs on demand.
 
 `timeout` limits the elapsed run time of a tool call. `idle_timeout` limits how long a foreground command may go without output. Both use seconds. Use a job ID and later polling when the work should outlive the call that started it.
 
