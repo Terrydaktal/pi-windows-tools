@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -129,6 +129,80 @@ test("failed scp preserves the prior download and reports the omission of an SSH
   assert.deepEqual(await readFile(localPath), newData);
   assert.equal((await stat(localPath)).mode & 0o777, 0o640);
   assert.ok(!(await readdir(options.cwd)).some((name) => name.startsWith(".pi-download-")));
+});
+
+test("recursive downloads privately stage whole trees and validate all wildcard entries", async (t) => {
+  const options = await fixture(t);
+  const target = join(options.cwd, "incoming");
+  await mkdir(join(target, "data"), { recursive: true });
+  await writeFile(join(target, "data", "old.txt"), "keep this");
+  await writeFile(join(target, "first.bin"), "original");
+  const progress = [];
+  const transfer = (result, conflictingEntry = false) => executeWindowsCopy({
+    host, direction: "download", remote_path: "C:\\Temp\\*", local_path: target, recursive: true,
+  }, {
+    ...options,
+    onUpdate: (update) => progress.push(update),
+    spawnProcess: async (command, args, { onData }) => {
+      assert.equal(command, "scp");
+      assert.ok(args.includes("-r"));
+      const staging = args.at(-1);
+      assert.notEqual(staging, target);
+      await mkdir(join(staging, "data"));
+      await writeFile(join(staging, "data", "new.txt"), "new data");
+      await writeFile(join(staging, "first.bin"), "replacement");
+      if (conflictingEntry) {
+        await mkdir(join(staging, "last"));
+        await writeFile(join(target, "last"), "blocks directory publication");
+      }
+      onData(Buffer.from("remote transfer progress"), "stderr");
+      return result;
+    },
+  });
+  await assert.rejects(transfer({ outcome: "exited", exitCode: 2 }), (error) => {
+    assert.deepEqual(error.resultDetails.shellExit, { code: 2, outcome: "exited" });
+    return true;
+  });
+  assert.deepEqual(await readdir(join(target, "data")), ["old.txt"]);
+  assert.equal(await readFile(join(target, "first.bin"), "utf8"), "original");
+  await assert.rejects(transfer(success, true), /Expected a directory/);
+  assert.deepEqual(await readdir(join(target, "data")), ["old.txt"]);
+  assert.equal(await readFile(join(target, "first.bin"), "utf8"), "original");
+  assert.deepEqual((await transfer(success)).details.shellExit, { code: 0, outcome: "exited" });
+  assert.deepEqual((await readdir(join(target, "data"))).sort(), ["new.txt", "old.txt"]);
+  assert.equal(await readFile(join(target, "first.bin"), "utf8"), "replacement");
+  assert.ok(!(await readdir(target)).some((name) => name.startsWith(".pi-download-")));
+  assert.ok(progress.some((update) => update.text.includes("remote transfer progress")));
+  assert.equal(progress.at(-1).details.windowsCopy.phase, "publish");
+});
+
+test("failed publication rolls back entries already delivered from the same wildcard transfer", async (t) => {
+  const options = await fixture(t);
+  const target = join(options.cwd, "incoming");
+  const later = join(target, "later");
+  await mkdir(later, { recursive: true });
+  await writeFile(join(target, "first"), "original");
+  await writeFile(join(later, "blocked"), "previous");
+  await chmod(later, 0o500);
+  try {
+    await assert.rejects(executeWindowsCopy({
+      host, direction: "download", remote_path: "C:\\Temp\\*", local_path: target, recursive: true,
+    }, {
+      ...options,
+      spawnProcess: async (_command, args) => {
+        const staging = args.at(-1);
+        await mkdir(join(staging, "later"));
+        await writeFile(join(staging, "first"), "replacement");
+        await writeFile(join(staging, "later", "blocked"), "replacement");
+        return success;
+      },
+    }), { code: "EACCES" });
+  } finally {
+    await chmod(later, 0o700);
+  }
+  assert.equal(await readFile(join(target, "first"), "utf8"), "original");
+  assert.equal(await readFile(join(later, "blocked"), "utf8"), "previous");
+  assert.deepEqual((await readdir(target)).sort(), ["first", "later"]);
 });
 
 test("background execution stages the wrapper and returns a job receipt", async (t) => {

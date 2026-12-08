@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync } from "node:fs";
-import { chmod, lstat, mkdtemp, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -881,14 +881,47 @@ function createWindowsOutput() {
   };
 }
 
-async function fileInfo(path) {
-  try { return await stat(path); }
+function shellExitDetails({ exitCode, exitSignal, outcome }) {
+  return {
+    code: exitCode ?? null,
+    outcome: outcome === "idle_timeout" ? "timeout" : outcome,
+    ...(exitSignal ? { signal: exitSignal } : {}),
+    ...(outcome === "idle_timeout" || outcome === "timeout"
+      ? { timeoutKind: outcome === "idle_timeout" ? "idle" : "wall" }
+      : {}),
+  };
+}
+
+async function fileInfo(path, readStat = stat) {
+  try { return await readStat(path); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
+}
+
+let publication = Promise.resolve();
+
+async function planDownload(source, target, recursive, steps) {
+  const incoming = await lstat(source);
+  const previous = await fileInfo(target, lstat);
+  if (incoming.isDirectory() && recursive) {
+    if (previous && !previous.isDirectory()) throw new Error("Expected a directory at " + target);
+    const children = await readdir(source);
+    const childSteps = previous ? steps : [];
+    for (const child of children) {
+      await planDownload(join(source, child), join(target, child), recursive, childSteps);
+    }
+    if (!previous) steps.push({ source, target, directory: true });
+    return;
+  }
+  if (!incoming.isFile() || (previous && !previous.isFile())) {
+    throw new Error("Expected a regular downloaded file at " + target);
+  }
+  if (previous) await chmod(source, previous.mode & 0o777);
+  steps.push({ source, target, previous });
 }
 
 // Transfer into a private sibling directory so a failed download cannot truncate
 // a previous file. Keep scp's directory-target and wildcard semantics.
-async function stageDownload(destination) {
+async function stageDownload(destination, recursive) {
   const existing = await fileInfo(destination);
   if (existing && !existing.isDirectory() && !existing.isFile()) {
     throw new Error("Download destination must be a regular file or directory");
@@ -896,24 +929,67 @@ async function stageDownload(destination) {
   const resolved = existing ? await realpath(destination) : destination;
   const directoryTarget = existing?.isDirectory();
   const tempDir = await mkdtemp(join(directoryTarget ? resolved : dirname(resolved), ".pi-download-"));
-  const path = directoryTarget ? tempDir : join(tempDir, "payload");
-  return { tempDir, path, async publish() {
-    const entries = directoryTarget ? await readdir(tempDir) : ["payload"];
-    for (const entry of entries) {
-      const source = join(tempDir, entry);
-      if (!(await lstat(source)).isFile()) throw new Error("Expected a regular downloaded file");
-      const target = directoryTarget ? join(resolved, entry) : resolved;
-      const previous = await fileInfo(target);
-      if (previous && !previous.isFile()) throw new Error("Download destination must be a regular file");
-      if (previous) await chmod(source, previous.mode & 0o777);
-      await rename(source, previous ? await realpath(target) : target);
+  const path = join(tempDir, "payload");
+  try {
+    if (directoryTarget) await mkdir(path);
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true });
+    throw error;
+  }
+  let preserveStage = false;
+  const publish = async (signal) => {
+    const steps = [];
+    if (directoryTarget) {
+      for (const entry of await readdir(path)) {
+        await planDownload(join(path, entry), join(resolved, entry), recursive, steps);
+      }
+    } else {
+      await planDownload(path, resolved, recursive, steps);
     }
-  } };
+    const applied = [];
+    try {
+      for (const [index, step] of steps.entries()) {
+        signal?.throwIfAborted();
+        const backup = step.previous ? join(tempDir, "backup-" + index) : undefined;
+        if (backup) await link(step.target, backup);
+        await rename(step.source, step.target);
+        applied.push({ ...step, backup });
+      }
+    } catch (error) {
+      const failures = [];
+      for (const { source, target, backup, directory } of applied.reverse()) {
+        try {
+          if (backup) await rename(backup, target);
+          else if (directory) await rename(target, source);
+          else await unlink(target);
+        } catch (rollbackError) {
+          failures.push(rollbackError);
+        }
+      }
+      if (failures.length) {
+        preserveStage = true;
+        throw new AggregateError([error, ...failures], "Download rollback failed. Recovery files are in " + tempDir);
+      }
+      throw error;
+    }
+  };
+  return {
+    path,
+    publish(signal) {
+      const result = publication.then(() => publish(signal));
+      publication = result.catch(() => {});
+      return result;
+    },
+    async cleanup() {
+      if (!preserveStage) await rm(tempDir, { recursive: true, force: true });
+    },
+  };
 }
 
 export async function executeWindowsCopy(params, {
   cwd = process.cwd(),
   signal,
+  onUpdate,
   spawnProcess = defaultSpawnProcess,
   createOutput = createWindowsOutput,
   statPath = stat,
@@ -943,27 +1019,41 @@ export async function executeWindowsCopy(params, {
   }
 
   const controlPath = controlSocketPath({ host, user, port, baseDir: controlBaseDir });
-  if (signal?.aborted) throw new Error("File transfer aborted");
-  const download = direction === "download" && !recursive ? await stageDownload(localPath) : undefined;
-  const args = buildScpArgs({ host, user, port, controlPath, direction,
-    localPath: download?.path ?? localPath, remotePath, recursive });
   const startedAt = Date.now();
+  let download;
   let result;
   let snapshot;
-  let elapsedMs;
+  let phase = "stage";
+  const progress = (text, details = {}) => {
+    try { onUpdate?.({ text, details: { ...details, windowsCopy: { phase, direction, host } } }); }
+    catch { /* Progress observers do not participate in the transfer. */ }
+  };
   try {
+    if (signal?.aborted) throw new Error("File transfer aborted");
+    download = direction === "download" ? await stageDownload(localPath, recursive) : undefined;
+    const args = buildScpArgs({ host, user, port, controlPath, direction,
+      localPath: download?.path ?? localPath, remotePath, recursive });
+    phase = "transfer";
     const output = createOutput();
+    progress(direction === "download" ? "Downloading files" : "Uploading files");
+    let lastUpdate = -Infinity;
     try {
       result = await spawnProcess("scp", args, {
         signal,
         timeoutSeconds,
         idleTimeoutSeconds: timeoutSeconds,
-        onData: (chunk, stream) => output.append(stream, chunk),
+        onData: (chunk, stream) => {
+          output.append(stream, chunk);
+          if (onUpdate && performance.now() - lastUpdate >= 100) {
+            lastUpdate = performance.now();
+            const update = output.snapshot();
+            progress(update.text, update.details);
+          }
+        },
       });
     } finally {
       snapshot = output.finish();
     }
-    elapsedMs = Date.now() - startedAt;
     if (result.outcome !== "exited" || result.exitCode !== 0) {
       let status = result.outcome === "aborted"
         ? "File transfer aborted"
@@ -977,10 +1067,22 @@ export async function executeWindowsCopy(params, {
       throw new Error(text);
     }
     if (signal?.aborted) throw new Error("File transfer aborted");
-    if (download) await download.publish();
+    if (download) {
+      phase = "publish";
+      progress("Publishing downloaded files");
+      await download.publish(signal);
+    }
+  } catch (error) {
+    const shellExit = result && phase === "transfer" && !signal?.aborted
+      ? shellExitDetails(result) : { code: null, outcome: signal?.aborted ? "aborted" : "error" };
+    if (error instanceof Error) {
+      error.resultDetails = { ...snapshot?.details, shellExit, windowsCopy: { phase, direction, host } };
+    }
+    throw error;
   } finally {
-    if (download) await rm(download.tempDir, { recursive: true, force: true });
+    await download?.cleanup();
   }
+  const elapsedMs = Date.now() - startedAt;
   rememberTargetConnection(hostDefaults, { host, user, port });
   let sizeInfo = "";
   const statInfo = await statPath(localPath).catch(() => null);
@@ -990,7 +1092,8 @@ export async function executeWindowsCopy(params, {
     : `${host}:${normalizeWindowsScpPath(remotePath)} -> ${localPath}`;
   return {
     text: `Transferred ${arrow}${sizeInfo} in ${elapsedMs}ms.`,
-    details: { direction, host, localPath, remotePath, bytes: statInfo?.isFile() ? statInfo.size : undefined, elapsedMs },
+    details: { direction, host, localPath, remotePath, bytes: statInfo?.isFile() ? statInfo.size : undefined,
+      elapsedMs, shellExit: shellExitDetails(result) },
   };
 }
 
@@ -1312,14 +1415,7 @@ export async function executeWindowsCommand(params, {
     }
   }
 
-  const shellExit = {
-    code,
-    outcome: outcome === "idle_timeout" ? "timeout" : outcome,
-    ...(exitSignal ? { signal: exitSignal } : {}),
-    ...(outcome === "idle_timeout" || outcome === "timeout"
-      ? { timeoutKind: outcome === "idle_timeout" ? "idle" : "wall" }
-      : {}),
-  };
+  const shellExit = shellExitDetails(result);
   const details = { ...snapshot.details, shellExit, windowsSsh };
 
   if (outcome === "exited" && code === 0) {
