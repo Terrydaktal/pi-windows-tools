@@ -1063,7 +1063,7 @@ export async function executeWindowsCopy(params, {
         },
       });
     } finally {
-      snapshot = output.finish();
+      snapshot = await (output.finishAsync?.() ?? output.finish());
     }
     if (result.outcome !== "exited" || result.exitCode !== 0) {
       let status = result.outcome === "aborted"
@@ -1427,7 +1427,7 @@ export async function executeWindowsCommand(params, {
     throw error;
   } finally {
     if (timer) clearTimeout(timer);
-    snapshot = output?.finish();
+    if (output) snapshot = await (output.finishAsync?.() ?? output.finish());
   }
 
   const { exitCode: code, exitSignal, outcome } = result;
