@@ -103,7 +103,7 @@ await executeWindowsCopy({
 });
 ```
 
-Both functions accept a second options object with `signal` for cancellation, `cwd` for local paths, and `onUpdate` for progress. Share a `hostDefaults` map to reuse successful connection settings. Both return `{ text, details }`. Errors can carry command or transport information in `error.resultDetails`. Default capture keeps the latest 50 KiB per stream. A custom `createOutput` can supply `append(stream, chunk)`, `snapshot()`, and `finish()` or `finishAsync()`.
+Both functions accept a second options object with `signal` for cancellation, `cwd` for local paths, and `onUpdate` for progress. Share a `hostDefaults` map to reuse successful connection settings. Transient SSH authentication denials can retry twice within the original time budget. Both functions return `{ text, details }`. Errors can carry command or transport information in `error.resultDetails`. Default capture keeps the latest 50 KiB per stream. A custom `createOutput` can supply `append(stream, chunk)`, `snapshot()`, and `finish()` or `finishAsync()`.
 
 ## Project layout and tests
 

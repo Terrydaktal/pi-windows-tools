@@ -56,6 +56,37 @@ test("default capture retains a bounded Unicode tail", async (t) => {
   assert.equal(result.text, "[... output truncated ...]\n" + "🍀".repeat(12_799) + "!\n");
 });
 
+test("SSH retries the client login denial and never retries the same text from a script", async (t) => {
+  const options = await fixture(t);
+  const params = { host, user: "example user", script: "Get-Date" };
+  const denied = `example user@${host}: Permission denied (publickey,password,keyboard-interactive).\n`;
+  let attempts = 0;
+  const result = await executeWindowsCommand(params, {
+    ...options,
+    spawnProcess: async (_command, args, { onData }) => {
+      if (++attempts === 1) {
+        await writeFile(args[args.indexOf("-E") + 1], denied);
+        return { outcome: "exited", exitCode: 255 };
+      }
+      onData(Buffer.from("recovered\n"), "stdout");
+      return success;
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(result.text, "recovered\n");
+
+  attempts = 0;
+  await assert.rejects(executeWindowsCommand(params, {
+    ...options,
+    spawnProcess: async (_command, _args, { onData }) => {
+      attempts++;
+      onData(Buffer.from(denied), "stderr");
+      return { outcome: "exited", exitCode: 255 };
+    },
+  }), /SSH transport failed/);
+  assert.equal(attempts, 1);
+});
+
 test("idle timeout keeps injected capture details and runs cleanup with its own budget", async (t) => {
   const options = await fixture(t);
   const signal = new AbortController().signal;

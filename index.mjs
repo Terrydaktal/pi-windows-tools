@@ -4,6 +4,7 @@ import { lstatSync, mkdirSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const DEFAULT_WINDOWS_TIMEOUT_SECONDS = 30;
 export const DEFAULT_WINDOWS_IDLE_TIMEOUT_SECONDS = 30;
@@ -23,6 +24,7 @@ const SSH_CONNECT_TIMEOUT_SECONDS = 10;
 const SSH_CONTROL_PERSIST_SECONDS = 120;
 // A live multiplexed connection can retain handles to finished Windows shells.
 const SSH_DIRECT_CONNECTION_OPTIONS = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
+const SSH_AUTH_DENIED = /^[^\r\n]+@[^\r\n]+: Permission denied \([a-z,-]+\)\.?$/im;
 const STREAM_TAIL_BYTES = 50 * 1024;
 
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
@@ -858,11 +860,59 @@ export function defaultSpawnProcess(command, args, { signal, timeoutSeconds, idl
   });
 }
 
+async function runAuthenticatedProcess(spawnProcess, command, args, settings) {
+  const { onData, signal, timeoutSeconds } = settings;
+  const deadline = timeoutSeconds > 0 ? performance.now() + timeoutSeconds * 1000 : Infinity;
+  // OpenSSH logs its own authentication errors here. Remote stderr stays on
+  // the pipe, so a user script can never cause an SSH execution retry.
+  const logDir = command === "ssh" ? await mkdtemp(join(tmpdir(), "pi-win-ssh-")) : undefined;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const logPath = logDir ? join(logDir, `attempt-${attempt}.log`) : undefined;
+      const scpStderr = [];
+      let scpBytes = 0;
+      let hadOutput = false;
+      const result = await spawnProcess(command, logPath ? ["-E", logPath, ...args] : args, {
+        ...settings,
+        timeoutSeconds: deadline === Infinity ? timeoutSeconds : Math.max(0.001, (deadline - performance.now()) / 1000),
+        onData: (chunk, stream) => {
+          if (!logPath && !hadOutput && stream === "stderr" && scpBytes + chunk.length <= 4096) {
+            scpStderr.push(Buffer.from(chunk));
+            scpBytes += chunk.length;
+          } else {
+            hadOutput = true;
+            for (const pending of scpStderr.splice(0)) onData?.(pending, "stderr");
+            onData?.(chunk, stream);
+          }
+        },
+      });
+      const diagnostic = logPath ? await readFile(logPath).catch((error) => {
+        if (error.code === "ENOENT") return Buffer.alloc(0);
+        throw error;
+      }) : Buffer.concat(scpStderr);
+      const rejected = result.outcome === "exited" && (result.exitCode === 255 || (!logPath && result.exitCode === 1)) &&
+        !hadOutput && SSH_AUTH_DENIED.test(diagnostic.toString("utf8"));
+      const backoff = 250 * (attempt + 1);
+      if (!rejected || attempt >= 2 || signal?.aborted || performance.now() + backoff >= deadline) {
+        if (diagnostic.length) onData?.(diagnostic, "stderr");
+        return result;
+      }
+      try { await delay(backoff, undefined, { signal }); }
+      catch (error) {
+        if (signal?.aborted) return { outcome: "aborted", exitCode: null };
+        throw error;
+      }
+    }
+  } finally {
+    if (logDir) await rm(logDir, { recursive: true, force: true });
+  }
+}
+
 async function runSimpleSubprocess(spawnProcess, command, args, timeoutSeconds, signal, maximumBytes = 1024 * 1024) {
   let received = 0;
   const stdoutChunks = [];
   const stderrChunks = [];
-  const result = await spawnProcess(command, args, {
+  const result = await runAuthenticatedProcess(spawnProcess, command, args, {
     signal, timeoutSeconds,
     idleTimeoutSeconds: 0,
     onData: (chunk, stream) => {
@@ -881,7 +931,7 @@ async function runSimpleSubprocess(spawnProcess, command, args, timeoutSeconds, 
   };
 }
 
-function resolveTargetConnection(params, hostDefaults) {
+export function resolveTargetConnection(params, hostDefaults) {
   const host = validateNonEmptyLine(params?.host, "host", { forbidLeadingDash: true });
   const remembered = hostDefaults?.get(host);
   const userExplicit = params?.user !== undefined;
@@ -1111,7 +1161,7 @@ export async function executeWindowsCopy(params, {
     progress(direction === "download" ? "Downloading files" : "Uploading files");
     let lastUpdate = -Infinity;
     try {
-      result = await spawnProcess("scp", args, {
+      result = await runAuthenticatedProcess(spawnProcess, "scp", args, {
         signal,
         timeoutSeconds,
         idleTimeoutSeconds: timeoutSeconds,
@@ -1345,7 +1395,7 @@ export async function executeWindowsCommand(params, {
     kind: useInline ? "inline" : "staged",
     ...(inlineEncoded !== null ? { encodedCommandChars: inlineEncoded.length } : {}),
   };
-  const windowsSsh = { host, user, mode, runId, reusedUser, transport, ...(mode === "background" ? { job_id: runId } : {}) };
+  const windowsSsh = { host, user, port, mode, runId, reusedUser, transport, ...(mode === "background" ? { job_id: runId } : {}) };
   const launchReceipt = (status) => ({ job_id: runId, status, exit_code: null, host, user, port });
   if (mode === "background") {
     const receipt = launchReceipt("starting");
@@ -1476,7 +1526,7 @@ export async function executeWindowsCommand(params, {
   try {
     output = createOutput();
     if (mode !== "background") onUpdate?.();
-    result = await runTransport("executionMs", () => spawnProcess("ssh", sshArgs, {
+    result = await runTransport("executionMs", () => runAuthenticatedProcess(spawnProcess, "ssh", sshArgs, {
       signal,
       timeoutSeconds: remainingTime(),
       idleTimeoutSeconds,
