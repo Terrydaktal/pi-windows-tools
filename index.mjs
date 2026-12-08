@@ -1001,7 +1001,9 @@ async function stageDownload(destination, recursive) {
   }
   const resolved = existing ? await realpath(destination) : destination;
   const directoryTarget = existing?.isDirectory();
-  const tempDir = await mkdtemp(join(directoryTarget ? resolved : dirname(resolved), ".pi-download-"));
+  const parent = directoryTarget ? resolved : dirname(resolved);
+  if (!existing) await mkdir(parent, { recursive: true });
+  const tempDir = await mkdtemp(join(parent, ".pi-download-"));
   const path = join(tempDir, "payload");
   try {
     if (directoryTarget) await mkdir(path);

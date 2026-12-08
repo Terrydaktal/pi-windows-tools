@@ -132,6 +132,24 @@ test("failed scp preserves the prior download and reports the omission of an SSH
   assert.ok(!(await readdir(options.cwd)).some((name) => name.startsWith(".pi-download-")));
 });
 
+test("downloads create missing destination parents before staging", async (t) => {
+  const options = await fixture(t);
+  const localPath = join(options.cwd, "reports", "today", "artifact.txt");
+  const result = await executeWindowsCopy({
+    host, direction: "download", remote_path: "C:\\Temp\\artifact.txt", local_path: localPath,
+  }, {
+    ...options,
+    spawnProcess: async (command, args) => {
+      assert.equal(command, "scp");
+      await writeFile(args.at(-1), "fixture");
+      return success;
+    },
+  });
+  assert.equal(result.details.bytes, 7);
+  assert.equal(await readFile(localPath, "utf8"), "fixture");
+  assert.deepEqual(await readdir(join(options.cwd, "reports", "today")), ["artifact.txt"]);
+});
+
 test("recursive downloads privately stage whole trees and validate all wildcard entries", async (t) => {
   const options = await fixture(t);
   const target = join(options.cwd, "incoming");

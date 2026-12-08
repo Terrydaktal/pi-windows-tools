@@ -54,7 +54,7 @@ Send the whole script in one tool call. In JSON, `\n` encodes a line break and `
 }
 ```
 
-`local_path` is relative to the Pi session’s working directory or an absolute path on the Linux machine. `remote_path` is on Windows. Use `direction: "upload"` to send a file the other way and `recursive: true` for a directory.
+`local_path` is relative to the Pi session’s working directory or an absolute path on the Linux machine. Downloads create any missing local parent directories. `remote_path` is on Windows. Use `direction: "upload"` to send a file the other way and `recursive: true` for a directory.
 
 ### Command modes
 
