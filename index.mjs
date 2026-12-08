@@ -41,7 +41,8 @@ export const WINDOWS_BULK_KILL_SHELL_ERROR =
   "so bulk-killing cmd drops SSH (exit 255). Target specific child PIDs instead.";
 
 export const WINDOWS_CMD_SUBSHELL_ERROR =
-  "Avoid 'cmd /c' inside run_windows_command — invoke executables and .cmd/.bat scripts directly in PowerShell with '& \"C:\\path\\tool.exe\" arg1 arg2' to avoid cmd.exe quoting hazards.";
+  "Avoid 'cmd /c' inside run_windows_command. Invoke executables and .cmd/.bat scripts with PowerShell's call operator, " +
+  "for example & 'C:\\path\\tool.exe' arg1 arg2. Use 'first; second' for cmd's '&', or 'first; if ($?) { second }' for '&&'.";
 
 const PS_SLEEP_SECONDS = /\b(?:Start-Sleep|sleep)\s+(?:-(?:Seconds|s)\s+)?(\d+(?:\.\d+)?)\b/gi;
 const PS_SLEEP_MS = /\b(?:Start-Sleep|sleep)\s+-(?:Milliseconds|m)\s+(\d+(?:\.\d+)?)\b/gi;
