@@ -21,6 +21,8 @@ const CLEANUP_MARKER_START = "__PI_WIN_CLEANUP_JSON_START__";
 const CLEANUP_MARKER_END = "__PI_WIN_CLEANUP_JSON_END__";
 const SSH_CONNECT_TIMEOUT_SECONDS = 10;
 const SSH_CONTROL_PERSIST_SECONDS = 120;
+// A live multiplexed connection can retain handles to finished Windows shells.
+const SSH_DIRECT_CONNECTION_OPTIONS = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 const STREAM_TAIL_BYTES = 50 * 1024;
 
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
@@ -180,6 +182,8 @@ export function buildSshArgs({ host, user, port, controlPath, remoteCommand }) {
       "-o", `ControlPersist=${SSH_CONTROL_PERSIST_SECONDS}`,
       "-o", `ControlPath=${controlPath}`,
     );
+  } else {
+    args.push(...SSH_DIRECT_CONNECTION_OPTIONS);
   }
   if (port !== undefined) args.push("-p", String(port));
   if (user !== undefined) args.push("-l", user);
@@ -201,6 +205,8 @@ export function buildScpArgs({ host, user, port, controlPath, direction, localPa
       "-o", `ControlPersist=${SSH_CONTROL_PERSIST_SECONDS}`,
       "-o", `ControlPath=${controlPath}`,
     );
+  } else {
+    args.push(...SSH_DIRECT_CONNECTION_OPTIONS);
   }
   if (user !== undefined) args.push("-o", `User="${user}"`);
   if (port !== undefined) args.push("-P", String(port));
@@ -388,6 +394,48 @@ export function buildDesktopWrapper({
   ].join("\n");
 }
 
+const JOB_STATE = String.raw`function Read-JobResult {
+  if ([IO.File]::Exists("$base.rc")) {
+    $code = [int][IO.File]::ReadAllText("$base.rc")
+    $state = if ($code -eq 0) { 'completed' } else { 'failed' }
+    return @{ state = $state; exit_code = $code }
+  }
+  if ([IO.File]::Exists("$base.cancelled")) { return @{ state = 'cancelled'; exit_code = $null } }
+}
+function Get-JobProcess([string]$path) {
+  $processId, $ticks = [IO.File]::ReadAllText($path).Split(',')
+  if ([int]$processId -le 0) { return }
+  $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+  if ($process) {
+    try {
+      if ($process.StartTime.ToUniversalTime().Ticks -eq [long]$ticks -and -not $process.HasExited) { return $process }
+    } catch {
+      if (Get-Process -Id $processId -ErrorAction SilentlyContinue) { throw }
+    }
+    $process.Dispose()
+  }
+}
+function Read-JobState {
+  $result = Read-JobResult
+  if ($result) { return $result }
+  if ([IO.File]::Exists("$base.identity")) {
+    $process = Get-JobProcess "$base.identity"
+    if ($process) { return @{ state = 'running'; exit_code = $null; process = $process } }
+  } else {
+    if (-not [IO.File]::Exists("$base.spawned")) { return @{ state = 'starting'; exit_code = $null } }
+    $process = Get-JobProcess "$base.spawned"
+    if ($process) {
+      $process.Dispose()
+      return @{ state = 'starting'; exit_code = $null }
+    }
+  }
+  # The runner can publish its exit code while we check the process.
+  $result = Read-JobResult
+  if ($result) { return $result }
+  return @{ state = 'lost'; exit_code = $null }
+}
+`;
+
 // Installed beside the job's logs at launch. Subsequent operations require one
 // SSH call and never re-submit the user's script.
 const JOB_CONTROLLER = String.raw`param(
@@ -396,23 +444,7 @@ const JOB_CONTROLLER = String.raw`param(
 )
 $ErrorActionPreference = 'Stop'
 $base = $PSCommandPath.Substring(0, $PSCommandPath.Length - '.control.ps1'.Length)
-function Read-State {
-  if ([IO.File]::Exists("$base.rc")) {
-    $code = [int][IO.File]::ReadAllText("$base.rc")
-    $state = if ($code -eq 0) { 'completed' } else { 'failed' }
-    return @{ state = $state; exit_code = $code }
-  }
-  if ([IO.File]::Exists("$base.cancelled")) { return @{ state = 'cancelled'; exit_code = $null } }
-  if (-not [IO.File]::Exists("$base.identity")) { return @{ state = 'starting'; exit_code = $null } }
-  $identity = [IO.File]::ReadAllText("$base.identity").Split(',')
-  $process = Get-Process -Id ([int]$identity[0]) -ErrorAction SilentlyContinue
-  if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq [long]$identity[1]) {
-    return @{ state = 'running'; exit_code = $null; process = $process }
-  }
-  if ([IO.File]::Exists("$base.rc")) { return Read-State }
-  if ([IO.File]::Exists("$base.cancelled")) { return @{ state = 'cancelled'; exit_code = $null } }
-  return @{ state = 'lost'; exit_code = $null }
-}
+${JOB_STATE}
 function Read-Log([string]$name, [long]$offset) {
   $path = "$base.$name"
   $length = 0L
@@ -435,8 +467,9 @@ function Read-Log([string]$name, [long]$offset) {
 }
 $deadline = [DateTime]::UtcNow.AddSeconds($WaitSeconds)
 do {
-  $result = Read-State
+  $result = Read-JobState
   if ($Action -ne 'wait' -or $result.state -notin @('running','starting') -or [DateTime]::UtcNow -ge $deadline) { break }
+  if ($result.process) { $result.process.Dispose() }
   Start-Sleep -Milliseconds 200
 } while ($true)
 if ($Action -eq 'cancel' -and $result.state -eq 'starting') { throw 'Job identity is still being published; retry cancel.' }
@@ -446,14 +479,19 @@ if ($Action -eq 'cancel' -and $result.state -eq 'running') {
   $null = $process.Handle
   if (-not $process.HasExited) {
     $command = (Get-CimInstance Win32_Process -Filter ("ProcessId=" + $process.Id)).CommandLine
-    $runner = [Regex]::Escape("$base.ps1")
-    if ($command -notmatch ('-File\s+"?' + $runner + '"?\s*$')) { throw 'Windows job runner identity could not be verified.' }
-    & taskkill.exe /T /F /PID $process.Id | Out-Null
-    if ($LASTEXITCODE -ne 0 -and -not $process.HasExited) { throw 'Windows could not cancel the job tree.' }
-    if (-not [IO.File]::Exists("$base.rc")) { [IO.File]::WriteAllText("$base.cancelled", 'cancelled') }
+    if (-not $process.HasExited) {
+      $runner = [Regex]::Escape("$base.ps1")
+      if ($command -notmatch ('-File\s+"?' + $runner + '"?\s*$')) { throw 'Windows job runner identity could not be verified.' }
+      & taskkill.exe /T /F /PID $process.Id | Out-Null
+      if ($LASTEXITCODE -eq 0) {
+        if (-not [IO.File]::Exists("$base.rc")) { [IO.File]::WriteAllText("$base.cancelled", 'cancelled') }
+      } elseif (-not $process.HasExited) { throw 'Windows could not cancel the job tree.' }
+    }
   }
-  $result = Read-State
+  $process.Dispose()
+  $result = Read-JobState
 }
+if ($result.process) { $result.process.Dispose() }
 $result.Remove('process')
 $result.stdout = Read-Log 'out' $StdoutOffset
 $result.stderr = Read-Log 'err' $StderrOffset
@@ -484,18 +522,19 @@ export function buildBackgroundWrapper({
     "$ErrorActionPreference = 'Continue'",
     "$PSDefaultParameterValues['Out-String:Width'] = 4096",
     "$u = [System.Text.UTF8Encoding]::new($false)",
-    "[Console]::InputEncoding = $u; [Console]::OutputEncoding = $u; $OutputEncoding = $u",
     `$env:PI_WIN_RUN_ID = ${psSingleQuote(runId)}`,
-    `Set-Content -LiteralPath ${psSingleQuote(pidPath)} -Value ([string]$PID) -Encoding Ascii -NoNewline`,
     `$__base = ${psSingleQuote(jobBase)}`,
-    "$__ticks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks",
-    '[IO.File]::WriteAllText("$__base.identity.tmp", "$PID,$__ticks"); [IO.File]::Move("$__base.identity.tmp", "$__base.identity")',
-    `$__piOut = New-Object System.IO.StreamWriter(${psSingleQuote(outPath)}, $false, $u)`,
-    `$__piErr = New-Object System.IO.StreamWriter(${psSingleQuote(errPath)}, $false, $u)`,
-    "$__piOut.AutoFlush = $true; $__piErr.AutoFlush = $true",
+    "$__piOut = $null; $__piErr = $null",
     "$__piExit = 0",
     "try {",
-    `  Set-Location -LiteralPath ${psSingleQuote(cwd)}`,
+    "  $__ticks = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().Ticks",
+    '  [IO.File]::WriteAllText("$__base.identity.tmp", "$PID,$__ticks"); [IO.File]::Move("$__base.identity.tmp", "$__base.identity")',
+    `  Set-Content -LiteralPath ${psSingleQuote(pidPath)} -Value ([string]$PID) -Encoding Ascii -NoNewline`,
+    `  $__piOut = [IO.StreamWriter]::new(${psSingleQuote(outPath)}, $false, $u)`,
+    `  $__piErr = [IO.StreamWriter]::new(${psSingleQuote(errPath)}, $false, $u)`,
+    "  $__piOut.AutoFlush = $true; $__piErr.AutoFlush = $true",
+    "  [Console]::InputEncoding = $u; [Console]::OutputEncoding = $u; $OutputEncoding = $u",
+    "  Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction Stop",
     "  $global:LASTEXITCODE = 0",
     `  [IO.File]::WriteAllBytes(${psSingleQuote(userScriptPath)}, [Convert]::FromBase64String(${psSingleQuote(userScriptB64)}))`,
     `  & ${psSingleQuote(userScriptPath)} 2>&1 | ForEach-Object {`,
@@ -504,13 +543,15 @@ export function buildBackgroundWrapper({
     "  }",
     "  if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $__piExit = [int]$global:LASTEXITCODE }",
     "} catch {",
-    "  $__piErr.WriteLine(($_ | Out-String).TrimEnd())",
-    "  if ($_.ScriptStackTrace) { $__piErr.WriteLine($_.ScriptStackTrace) }",
     "  $__piExit = 1",
+    "  $__writer = if ($__piErr) { $__piErr } else { [Console]::Error }",
+    "  $__writer.WriteLine(($_ | Out-String).TrimEnd())",
+    "  if ($_.ScriptStackTrace) { $__writer.WriteLine($_.ScriptStackTrace) }",
     "} finally {",
     "  $__j = @(Get-Job -ErrorAction SilentlyContinue); if ($__j.Count -gt 0) { $__j | Stop-Job -ErrorAction SilentlyContinue; $__j | Remove-Job -Force -ErrorAction SilentlyContinue }",
     `  Remove-Item -LiteralPath ${psSingleQuote(userScriptPath)} -Force -ErrorAction SilentlyContinue`,
-    "  $__piOut.Dispose(); $__piErr.Dispose()",
+    "  if ($__piOut) { $__piOut.Dispose() }",
+    "  if ($__piErr) { $__piErr.Dispose() }",
     '  [IO.File]::WriteAllText("$__base.rc.tmp", [string]$__piExit); [IO.File]::Move("$__base.rc.tmp", "$__base.rc")',
     "}",
   ].join("\n");
@@ -524,6 +565,8 @@ export function buildBackgroundWrapper({
   return [
     "$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'",
     "$u = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $u; $OutputEncoding = $u",
+    `$base = ${psSingleQuote(jobBase)}`,
+    JOB_STATE,
     `$__piStage = ${psSingleQuote(stageDir)}`,
     "$null = New-Item -ItemType Directory -Force -Path $__piStage",
     `$__piCwd = ${psSingleQuote(cwd)}`,
@@ -545,23 +588,42 @@ export function buildBackgroundWrapper({
     "    Write-Output ('__PI_WINDOWS_JOB__' + (@{status='existing';exit_code=$null} | ConvertTo-Json -Compress))",
     "    return",
     "  }",
-    `  [System.IO.File]::WriteAllBytes($__piRunner, [Convert]::FromBase64String(${psSingleQuote(innerB64)}))`,
-    `  [IO.File]::WriteAllBytes($__controller, [Convert]::FromBase64String(${psSingleQuote(controllerB64)}))`,
-    `  $__proc = Start-Process -FilePath ${psSingleQuote(shellExe)} -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$__piRunner) -WorkingDirectory $__piCwd -WindowStyle Hidden -PassThru`,
-    "  $__deadline = (Get-Date).AddMilliseconds(1500)",
-    `  while (-not (Test-Path -LiteralPath ${psSingleQuote(pidPath)}) -and -not (Test-Path -LiteralPath ${psSingleQuote(rcPath)}) -and (Get-Date) -lt $__deadline) { Start-Sleep -Milliseconds 100 }`,
-    "  $__bgPid = $__proc.Id",
-    `  if (Test-Path -LiteralPath ${psSingleQuote(pidPath)}) {`,
-    `    $__rawPid = (Get-Content -LiteralPath ${psSingleQuote(pidPath)} -Raw -ErrorAction SilentlyContinue).Trim()`,
-    "    if ($__rawPid -match '^\\d+$') { $__bgPid = [int]$__rawPid }",
+    "  try {",
+    `    $__exe = (Get-Command -Name ${psSingleQuote(shellExe)} -CommandType Application | Select-Object -First 1).Path`,
+    `    $__command = '"{0}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}"' -f $__exe, $__piRunner`,
+    "    $__directory = Convert-Path -LiteralPath $__piCwd",
+    "    $__environment = [string[]]@(",
+    '      [Environment]::GetEnvironmentVariables().GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }',
+    "    )",
+    "    $__startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{",
+    "      ShowWindow = [uint16]0; EnvironmentVariables = $__environment",
+    "    }",
+    `    [IO.File]::WriteAllBytes($__piRunner, [Convert]::FromBase64String(${psSingleQuote(innerB64)}))`,
+    `    [IO.File]::WriteAllBytes("$__controller.tmp", [Convert]::FromBase64String(${psSingleQuote(controllerB64)}))`,
+    '    [IO.File]::Move("$__controller.tmp", $__controller)',
+    "  } catch {",
+    '    Remove-Item -LiteralPath $__piRunner, "$__controller.tmp", $__claim -Force -ErrorAction SilentlyContinue',
+    "    throw",
     "  }",
-    `  if (-not [IO.File]::Exists(${psSingleQuote(jobBase + ".identity")}) -and -not [IO.File]::Exists(${psSingleQuote(rcPath)}) -and $__proc.HasExited) { throw 'Background Windows process exited before publishing its identity.' }`,
-    "  $__alive = [bool](Get-Process -Id $__bgPid -ErrorAction SilentlyContinue)",
-    `  $__done = Test-Path -LiteralPath ${psSingleQuote(rcPath)}`,
-    `  $__jobCode = if ($__done) { [int]([IO.File]::ReadAllText(${psSingleQuote(rcPath)})) } else { $null }`,
-    "  $__jobState = if ($__done -and $__jobCode -eq 0) { 'completed' } elseif ($__done) { 'failed' } elseif ($__alive) { 'running' } else { 'lost' }",
-    "  Write-Output ('__PI_WINDOWS_JOB__' + (@{status=$__jobState;exit_code=$__jobCode} | ConvertTo-Json -Compress))",
-    `  Write-Output ("Started background Windows process (runId=${runId}, PID=" + $__bgPid + ", running=" + $__alive + ", finished=" + $__done + ").")`,
+    "  # The local WMI service starts the runner outside the OpenSSH session job.",
+    "  $__created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{",
+    "    CommandLine = $__command; CurrentDirectory = $__directory; ProcessStartupInformation = $__startup",
+    "  }",
+    "  if ($__created.ReturnValue -ne 0) {",
+    '    $__message = "Windows could not start the background job (Win32_Process.Create returned $($__created.ReturnValue))."',
+    '    [IO.File]::WriteAllText("$base.err", $__message + [Environment]::NewLine)',
+    '    [IO.File]::WriteAllText("$base.rc.tmp", "1"); [IO.File]::Move("$base.rc.tmp", "$base.rc")',
+    "    [Console]::Error.WriteLine($__message)",
+    "  } else {",
+    "    # Startup tracking can report an early exit. Only the runner publishes its cancel identity.",
+    "    $__bgPid = [int]$__created.ProcessId; $__ticks = 0L",
+    "    try { $__ticks = (Get-Process -Id $__bgPid -ErrorAction Stop).StartTime.ToUniversalTime().Ticks } catch {}",
+    '    [IO.File]::WriteAllText("$base.spawned.tmp", "$__bgPid,$__ticks"); [IO.File]::Move("$base.spawned.tmp", "$base.spawned")',
+    "  }",
+    "  $__state = Read-JobState",
+    "  if ($__state.process) { $__state.process.Dispose() }",
+    "  Write-Output ('__PI_WINDOWS_JOB__' + (@{status=$__state.state;exit_code=$__state.exit_code} | ConvertTo-Json -Compress))",
+    `  Write-Output ("Background Windows job ${runId} status: " + $__state.state)`,
     `  Write-Output ("Stdout log: ${outPath}")`,
     `  Write-Output ("Stderr log: ${errPath}")`,
     `  Write-Output ("Exit code file: ${rcPath}")`,
@@ -1004,7 +1066,6 @@ export async function executeWindowsCopy(params, {
   spawnProcess = defaultSpawnProcess,
   createOutput = createWindowsOutput,
   statPath = stat,
-  controlBaseDir = tmpdir(),
   hostDefaults,
 } = {}) {
   const { host, user, port, userExplicit } = resolveTargetConnection(params, hostDefaults);
@@ -1029,7 +1090,6 @@ export async function executeWindowsCopy(params, {
     }
   }
 
-  const controlPath = controlSocketPath({ host, user, port, baseDir: controlBaseDir });
   const startedAt = Date.now();
   let download;
   let result;
@@ -1042,7 +1102,7 @@ export async function executeWindowsCopy(params, {
   try {
     if (signal?.aborted) throw new Error("File transfer aborted");
     download = direction === "download" ? await stageDownload(localPath, recursive) : undefined;
-    const args = buildScpArgs({ host, user, port, controlPath, direction,
+    const args = buildScpArgs({ host, user, port, direction,
       localPath: download?.path ?? localPath, remotePath, recursive });
     phase = "transfer";
     const output = createOutput();
@@ -1134,7 +1194,7 @@ function decodeJobLog(page, offset, maxBytes) {
   return { text, next: offset + Buffer.byteLength(text), length: page.length };
 }
 
-async function windowsJobAction(params, { host, user, port, hostDefaults, controlBaseDir, signal, spawnProcess }) {
+async function windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess }) {
   const { job_action: action, job_id: jobId } = params;
   if (!JOB_ACTIONS.includes(action) || typeof jobId !== "string" || !/^pi-[a-f0-9]{12}$/.test(jobId)) {
     throw new Error("Provide job_action and the job_id returned by a background Windows run");
@@ -1155,10 +1215,9 @@ async function windowsJobAction(params, { host, user, port, hostDefaults, contro
   }
   const shell = validateShellExecutable(params.shell);
   const timeout = validateTimeout(params.timeout, Math.max(DEFAULT_WINDOWS_TIMEOUT_SECONDS, waitSeconds + SSH_CONNECT_TIMEOUT_SECONDS + 2), "timeout");
-  const controlPath = controlSocketPath({ host, user, port, baseDir: controlBaseDir });
   const scriptPath = `${DEFAULT_WINDOWS_STAGE_DIR}\\bg-${jobId}.control.ps1`;
   const remoteCommand = `${shell} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${scriptPath} ${action} ${outOffset} ${errOffset} ${maxBytes} ${waitSeconds}`;
-  const args = buildSshArgs({ host, user, port, controlPath, remoteCommand });
+  const args = buildSshArgs({ host, user, port, remoteCommand });
   const reply = await runSimpleSubprocess(spawnProcess, "ssh", args, timeout, signal, 128 * 1024);
   if (reply.outcome !== "exited" || reply.exitCode !== 0) {
     throw new Error(`Windows job ${action} failed (${reply.outcome}${reply.exitCode == null ? "" : ` ${reply.exitCode}`}): ${reply.stderr.trim()}`);
@@ -1200,7 +1259,7 @@ export async function executeWindowsCommand(params, {
   const { host, user, port, userExplicit, reusedUser } = resolveTargetConnection(params, hostDefaults);
   if (signal?.aborted) throw new Error("Windows command aborted");
   if (params?.job_action !== undefined) {
-    return windowsJobAction(params, { host, user, port, hostDefaults, controlBaseDir, signal, spawnProcess });
+    return windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess });
   }
   if ([params?.stdout_offset, params?.stderr_offset, params?.max_bytes, params?.wait_timeout].some((value) => value !== undefined)) {
     throw new Error("Stream offsets, max_bytes and wait_timeout require a job_action");
@@ -1270,7 +1329,6 @@ export async function executeWindowsCommand(params, {
 
   const runId = requestedJob ?? makeRunId();
   const stageDir = DEFAULT_WINDOWS_STAGE_DIR;
-  const controlPath = controlSocketPath({ host, user, port, baseDir: controlBaseDir });
 
   // Inline via -EncodedCommand for short headless scripts; stage the full wrapper .ps1
   // via scp whenever encoded length exceeds the safe Windows cmd.exe CLI limit (or desktop mode).
@@ -1314,7 +1372,7 @@ export async function executeWindowsCommand(params, {
   const discardStagedWrapper = async () => {
     if (!wrapRemotePath) return;
     const cleanup = encodePowerShellCommand(`Remove-Item -LiteralPath ${psSingleQuote(wrapRemotePath)} -Force -EA 0`);
-    const args = buildSshArgs({ host, user, port, controlPath,
+    const args = buildSshArgs({ host, user, port,
       remoteCommand: `${shellExe} -NoProfile -NonInteractive -EncodedCommand ${cleanup}` });
     // Cleanup has its own short budget even when the caller cancelled the upload.
     await runTransport("cleanupMs", () => runSimpleSubprocess(spawnProcess, "ssh", args, CLEANUP_TIMEOUT_SECONDS)).catch(() => {});
@@ -1335,7 +1393,7 @@ export async function executeWindowsCommand(params, {
       `$null=New-Item -ItemType Directory -Force -Path ${psSingleQuote(stageDir)}`,
     );
     const mkdirArgs = buildSshArgs({
-      host, user, port, controlPath,
+      host, user, port,
       remoteCommand: `${shellExe} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${mkdirEncoded}`,
     });
     await runTransport("mkdirMs", async () => {
@@ -1353,7 +1411,7 @@ export async function executeWindowsCommand(params, {
       await runTransport("localWriteMs", () => localIo(() =>
         writeTempFile(localTemp, "\uFEFF" + stagedWrapper, { encoding: "utf8", mode: 0o600, flag: "wx", signal: fileSignal })));
       const scpArgs = buildScpArgs({
-        host, user, port, controlPath,
+        host, user, port,
         direction: "upload",
         localPath: localTemp,
         remotePath: wrapRemotePath,
@@ -1376,7 +1434,7 @@ export async function executeWindowsCommand(params, {
     }
     remoteCommand = `${shellExe} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${wrapRemotePath}`;
   }
-  const sshArgs = buildSshArgs({ host, user, port, controlPath, remoteCommand });
+  const sshArgs = buildSshArgs({ host, user, port, remoteCommand });
 
   let output;
   let hadOutput = false;
@@ -1440,7 +1498,7 @@ export async function executeWindowsCommand(params, {
     try {
       const cleanupEncoded = encodePowerShellCommand(buildCleanupScript({ runId, stageDir, wrapRemotePath }));
       const cleanupArgs = buildSshArgs({
-        host, user, port, controlPath,
+        host, user, port,
         remoteCommand: `${shellExe} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${cleanupEncoded}`,
       });
       const cleanupRes = await runTransport("cleanupMs", () =>
@@ -1467,7 +1525,7 @@ export async function executeWindowsCommand(params, {
       if (marker) {
         try {
           const candidate = JSON.parse(marker[1]);
-          if (candidate && ["starting", "running", "existing", "completed", "failed", "lost"].includes(candidate.status) &&
+          if (candidate && ["starting", "running", "existing", "completed", "failed", "cancelled", "lost"].includes(candidate.status) &&
               (["completed", "failed"].includes(candidate.status) ? Number.isSafeInteger(candidate.exit_code) : candidate.exit_code === null)) {
             receipt = { status: candidate.status, exit_code: candidate.exit_code };
           }

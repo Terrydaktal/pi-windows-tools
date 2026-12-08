@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { executeWindowsCommand, executeWindowsCopy } from "pi-windows-tools";
+import { defaultSpawnProcess, executeWindowsCommand, executeWindowsCopy, psSingleQuote } from "pi-windows-tools";
 
 const host = "fixture.invalid";
 const success = { outcome: "exited", exitCode: 0 };
@@ -216,6 +217,8 @@ test("background execution stages the wrapper and returns a job receipt", async 
     makeRunId: () => jobId,
     spawnProcess: async (command, args, { onData }) => {
       commands.push(command);
+      assert.ok(args.includes("ControlMaster=no"));
+      assert.ok(args.includes("ControlPath=none"));
       if (command === "scp") {
         assert.equal(args.at(-1), `${host}:C:/Temp/pi/wrap-${jobId}.ps1`);
         const wrapper = await readFile(args.at(-2), "utf8");
@@ -299,4 +302,59 @@ test("background output reports byte cursors at the last complete Unicode charac
   assert.equal(result.details.next_stdout_offset, 3);
   assert.equal(result.details.has_more, true);
   assert.match(result.text, /\[stdout\]\nabc$/);
+});
+
+const liveHost = process.env.PI_WINDOWS_TEST_HOST;
+
+test("a Windows background job finishes after its launch connection closes", {
+  skip: liveHost ? false : "Set PI_WINDOWS_TEST_HOST to run against Windows OpenSSH",
+  timeout: 90_000,
+}, async (t) => {
+  const user = process.env.PI_WINDOWS_TEST_USER;
+  const target = { host: liveHost, ...(user ? { user } : {}) };
+  const jobId = `pi-${randomBytes(6).toString("hex")}`;
+  const job = { host: liveHost, job_id: jobId };
+  const filter = psSingleQuote(`bg-${jobId}.*`);
+  const gate = psSingleQuote(`C:\\Temp\\pi\\bg-${jobId}.gate`);
+  const options = {
+    ...await fixture(t),
+    hostDefaults: new Map(),
+    spawnProcess: (command, args, settings) =>
+      defaultSpawnProcess(command, ["-o", "StrictHostKeyChecking=yes", ...args], settings),
+  };
+  t.after(async () => {
+    await executeWindowsCommand({ ...target, job_id: jobId, job_action: "cancel" }, options).catch(() => {});
+    await executeWindowsCommand({
+      ...target,
+      script: `Get-ChildItem -LiteralPath 'C:\\Temp\\pi' -Filter ${filter} -File | Remove-Item -Force`,
+    }, options);
+  });
+
+  const receipt = await executeWindowsCommand({
+    ...target, job_id: jobId, mode: "background",
+    script: [
+      'Write-Output "before gate"',
+      "$deadline = [DateTime]::UtcNow.AddSeconds(30)",
+      `while (-not (Test-Path -LiteralPath ${gate})) {`,
+      "  if ([DateTime]::UtcNow -ge $deadline) { exit 19 }",
+      "  Start-Sleep -Milliseconds 100",
+      "}",
+      'Write-Output "after gate"',
+      'Write-Error "expected stderr"',
+      "exit 7",
+    ].join("\n"),
+  }, options);
+  assert.equal(receipt.details.job_id, jobId);
+  assert.ok(["starting", "running"].includes(receipt.details.status), receipt.text);
+  const status = await executeWindowsCommand({ ...job, job_action: "status" }, options);
+  assert.ok(["starting", "running"].includes(status.details.status), status.text);
+
+  const release = await executeWindowsCommand({ host: liveHost, script: `Set-Content -LiteralPath ${gate} -Value go` }, options);
+  if (user) assert.equal(release.details.windowsSsh.reusedUser, true);
+  const done = await executeWindowsCommand({ ...job, job_action: "wait", wait_timeout: 15 }, options);
+  assert.equal(done.details.status, "failed", done.text);
+  assert.equal(done.details.exit_code, 7, done.text);
+  const output = await executeWindowsCommand({ ...job, job_action: "output" }, options);
+  assert.match(output.text, /\[stdout\]\nbefore gate\r?\nafter gate/);
+  assert.match(output.text, /\[stderr\][\s\S]*expected stderr/);
 });
