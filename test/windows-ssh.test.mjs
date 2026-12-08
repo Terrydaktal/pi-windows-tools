@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { defaultSpawnProcess, executeWindowsCommand, executeWindowsCopy, psSingleQuote } from "pi-windows-tools";
+import { defaultSpawnProcess, encodePowerShellCommand, executeWindowsCommand, executeWindowsCopy, psSingleQuote } from "pi-windows-tools";
 
 const host = "fixture.invalid";
 const success = { outcome: "exited", exitCode: 0 };
@@ -355,6 +355,15 @@ test("background output reports byte cursors at the last complete Unicode charac
 
 const liveHost = process.env.PI_WINDOWS_TEST_HOST;
 
+async function liveOptions(t) {
+  return {
+    ...await fixture(t),
+    hostDefaults: new Map(),
+    spawnProcess: (command, args, settings) =>
+      defaultSpawnProcess(command, ["-o", "StrictHostKeyChecking=yes", ...args], settings),
+  };
+}
+
 test("a Windows background job finishes after its launch connection closes", {
   skip: liveHost ? false : "Set PI_WINDOWS_TEST_HOST to run against Windows OpenSSH",
   timeout: 90_000,
@@ -365,12 +374,7 @@ test("a Windows background job finishes after its launch connection closes", {
   const job = { host: liveHost, job_id: jobId };
   const filter = psSingleQuote(`bg-${jobId}.*`);
   const gate = psSingleQuote(`C:\\Temp\\pi\\bg-${jobId}.gate`);
-  const options = {
-    ...await fixture(t),
-    hostDefaults: new Map(),
-    spawnProcess: (command, args, settings) =>
-      defaultSpawnProcess(command, ["-o", "StrictHostKeyChecking=yes", ...args], settings),
-  };
+  const options = await liveOptions(t);
   t.after(async () => {
     await executeWindowsCommand({ ...target, job_id: jobId, job_action: "cancel" }, options).catch(() => {});
     await executeWindowsCommand({
@@ -406,4 +410,37 @@ test("a Windows background job finishes after its launch connection closes", {
   const output = await executeWindowsCommand({ ...job, job_action: "output" }, options);
   assert.match(output.text, /\[stdout\]\nbefore gate\r?\nafter gate/);
   assert.match(output.text, /\[stderr\][\s\S]*expected stderr/);
+});
+
+test("a Windows daemon stays tracked after its script returns and cancel stops the child", {
+  skip: liveHost ? false : "Set PI_WINDOWS_TEST_HOST to run against Windows OpenSSH",
+  timeout: 45_000,
+}, async (t) => {
+  const user = process.env.PI_WINDOWS_TEST_USER;
+  const target = { host: liveHost, ...(user ? { user } : {}) };
+  const jobId = `pi-${randomBytes(6).toString("hex")}`;
+  const job = { ...target, job_id: jobId };
+  const options = await liveOptions(t);
+  const sleeper = psSingleQuote(encodePowerShellCommand("Start-Sleep -Seconds 30"));
+  t.after(async () => {
+    await executeWindowsCommand({ ...job, job_action: "cancel" }, options).catch(() => {});
+    await executeWindowsCommand({ ...target, script: `Get-ChildItem -LiteralPath 'C:\\Temp\\pi' -Filter ${psSingleQuote(`bg-${jobId}.*`)} -File | Remove-Item -Force` }, options);
+  });
+  const script = [
+    '$exe = (Get-Process -Id $PID).Path',
+    `$child = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',${sleeper})`,
+    'Write-Output ("child=" + $child.Id)',
+  ].join("\n");
+  const receipt = await executeWindowsCommand({ ...job, mode: "daemon", script }, options);
+  assert.ok(["starting", "running"].includes(receipt.details.status), receipt.text);
+  const status = await executeWindowsCommand({ ...job, job_action: "wait", wait_timeout: 2 }, options);
+  assert.equal(status.details.status, "running", status.text);
+  const output = await executeWindowsCommand({ ...job, job_action: "output" }, options);
+  const childId = output.text.match(/child=(\d+)/)?.[1];
+  assert.ok(childId, output.text);
+  const stopped = await executeWindowsCommand({ ...job, job_action: "cancel" }, options);
+  assert.equal(stopped.details.status, "cancelled", stopped.text);
+  const check = await executeWindowsCommand({ ...target,
+    script: `Write-Output ([bool](Get-Process -Id ${childId} -EA SilentlyContinue))` }, options);
+  assert.equal(check.text.trim(), "False");
 });

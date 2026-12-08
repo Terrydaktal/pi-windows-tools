@@ -148,8 +148,8 @@ function validateShellExecutable(shell) {
 
 function validateMode(mode) {
   const resolved = mode ?? "headless";
-  if (resolved !== "headless" && resolved !== "desktop" && resolved !== "background") {
-    throw new Error("mode must be 'headless', 'desktop', or 'background'");
+  if (!["headless", "desktop", "background", "daemon"].includes(resolved)) {
+    throw new Error("mode must be 'headless', 'desktop', 'background', or 'daemon'");
   }
   return resolved;
 }
@@ -500,6 +500,74 @@ $result.stderr = Read-Log 'err' $StderrOffset
 $result | ConvertTo-Json -Compress -Depth 3
 `;
 
+const DAEMON_JOB_SOURCE = String.raw`
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class PiDaemonJob {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicLimits {
+        public long ProcessTime, JobTime;
+        public uint Flags;
+        public UIntPtr MinWorkingSet, MaxWorkingSet;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters {
+        public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExtendedLimits {
+        public BasicLimits Basic;
+        public IoCounters Io;
+        public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Accounting {
+        public long TotalUser, TotalKernel, PeriodUser, PeriodKernel;
+        public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(SafeFileHandle job, int kind, ref ExtendedLimits limits, int size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, out Accounting accounting, int size, IntPtr returned);
+
+    public static SafeFileHandle TrackCurrentProcess() {
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var limits = new ExtendedLimits();
+        limits.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if (SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimits))) &&
+            AssignProcessToJobObject(job, GetCurrentProcess())) return job;
+        var error = new Win32Exception(Marshal.GetLastWin32Error());
+        job.Dispose();
+        throw error;
+    }
+
+    public static uint ActiveProcesses(SafeFileHandle job) {
+        Accounting accounting;
+        if (!QueryInformationJobObject(job, 1, out accounting, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return accounting.ActiveProcesses;
+    }
+}
+`;
+
 export function buildBackgroundWrapper({
   runId,
   script,
@@ -507,6 +575,7 @@ export function buildBackgroundWrapper({
   stageDir = DEFAULT_WINDOWS_STAGE_DIR,
   shellExe = "powershell.exe",
   selfDelete = false,
+  daemon = false,
 }) {
   const runnerPath = `${stageDir}\\bg-${runId}.ps1`;
   const pidPath = `${stageDir}\\bg-${runId}.pid`;
@@ -527,6 +596,7 @@ export function buildBackgroundWrapper({
     `$env:PI_WIN_RUN_ID = ${psSingleQuote(runId)}`,
     `$__base = ${psSingleQuote(jobBase)}`,
     "$__piOut = $null; $__piErr = $null",
+    ...(daemon ? ["$__daemonJob = $null"] : []),
     "$__piExit = 0",
     "try {",
     "  $__ticks = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().Ticks",
@@ -537,6 +607,10 @@ export function buildBackgroundWrapper({
     "  $__piOut.AutoFlush = $true; $__piErr.AutoFlush = $true",
     "  [Console]::InputEncoding = $u; [Console]::OutputEncoding = $u; $OutputEncoding = $u",
     "  Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction Stop",
+    ...(daemon ? [
+      `  Add-Type -ErrorAction Stop -TypeDefinition ${psSingleQuote(DAEMON_JOB_SOURCE)}`,
+      "  $__daemonJob = [PiDaemonJob]::TrackCurrentProcess()",
+    ] : []),
     "  $global:LASTEXITCODE = 0",
     `  [IO.File]::WriteAllBytes(${psSingleQuote(userScriptPath)}, [Convert]::FromBase64String(${psSingleQuote(userScriptB64)}))`,
     `  & ${psSingleQuote(userScriptPath)} 2>&1 | ForEach-Object {`,
@@ -544,6 +618,11 @@ export function buildBackgroundWrapper({
     "    else { $__piOut.WriteLine([string]$_) }",
     "  }",
     "  if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $__piExit = [int]$global:LASTEXITCODE }",
+    ...(daemon ? [
+      "  if ($__piExit -eq 0) {",
+      "    while ([PiDaemonJob]::ActiveProcesses($__daemonJob) -gt 1) { Start-Sleep -Milliseconds 250 }",
+      "  }",
+    ] : []),
     "} catch {",
     "  $__piExit = 1",
     "  $__writer = if ($__piErr) { $__piErr } else { [Console]::Error }",
@@ -555,6 +634,7 @@ export function buildBackgroundWrapper({
     "  if ($__piOut) { $__piOut.Dispose() }",
     "  if ($__piErr) { $__piErr.Dispose() }",
     '  [IO.File]::WriteAllText("$__base.rc.tmp", [string]$__piExit); [IO.File]::Move("$__base.rc.tmp", "$__base.rc")',
+    ...(daemon ? ["  if ($__daemonJob) { $__daemonJob.Dispose() }"] : []),
     "}",
   ].join("\n");
 
@@ -724,6 +804,9 @@ export function formatTimeoutDiagnosis(report, { hadOutput = false, elapsedSecon
       "Hint: Remote process appears blocked on a hidden GUI dialog, UAC prompt, or invalid CLI flag. " +
       "Inspect the executable type, flags, and window title above instead of retrying with a longer timeout.",
     );
+  }
+  if (descendants.length) {
+    lines.push("To launch a long-lived process, rerun its launch script explicitly with mode 'daemon'.");
   }
   return lines.join("\n");
 }
@@ -1249,7 +1332,7 @@ function decodeJobLog(page, offset, maxBytes) {
 async function windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess }) {
   const { job_action: action, job_id: jobId } = params;
   if (!JOB_ACTIONS.includes(action) || typeof jobId !== "string" || !/^pi-[a-f0-9]{12}$/.test(jobId)) {
-    throw new Error("Provide job_action and the job_id returned by a background Windows run");
+    throw new Error("Provide job_action and the job_id returned by a detached Windows run");
   }
   for (const name of ["script", "script_file", "cwd", "mode", "idle_timeout"]) {
     if (params[name] !== undefined) throw new Error(`${name} cannot be combined with job_action`);
@@ -1318,10 +1401,11 @@ export async function executeWindowsCommand(params, {
   }
 
   const mode = validateMode(params?.mode);
+  const detached = mode === "background" || mode === "daemon";
   const requestedJob = params?.job_id;
-  if (requestedJob !== undefined && (mode !== "background" || typeof requestedJob !== "string" ||
+  if (requestedJob !== undefined && (!detached || typeof requestedJob !== "string" ||
       !/^pi-[a-f0-9]{12}$/.test(requestedJob))) {
-    throw new Error("To supply job_id without job_action, use mode 'background' and a pi- identifier with 12 lowercase hex digits");
+    throw new Error("To supply job_id without job_action, use mode 'background' or 'daemon' and a pi- identifier with 12 lowercase hex digits");
   }
   const shellExe = validateShellExecutable(params?.shell);
   const remoteCwd = params?.cwd === undefined
@@ -1369,7 +1453,7 @@ export async function executeWindowsCommand(params, {
     scriptContent = params.script;
   }
 
-  if (mode !== "background" && hasLongWindowsSleep(scriptContent)) {
+  if (!detached && hasLongWindowsSleep(scriptContent)) {
     throw new Error(WINDOWS_LONG_SLEEP_ERROR);
   }
   if (isBulkKillSshShell(scriptContent)) {
@@ -1395,9 +1479,9 @@ export async function executeWindowsCommand(params, {
     kind: useInline ? "inline" : "staged",
     ...(inlineEncoded !== null ? { encodedCommandChars: inlineEncoded.length } : {}),
   };
-  const windowsSsh = { host, user, port, mode, runId, reusedUser, transport, ...(mode === "background" ? { job_id: runId } : {}) };
+  const windowsSsh = { host, user, port, mode, runId, reusedUser, transport, ...(detached ? { job_id: runId } : {}) };
   const launchReceipt = (status) => ({ job_id: runId, status, exit_code: null, host, user, port });
-  if (mode === "background") {
+  if (detached) {
     const receipt = launchReceipt("starting");
     try { onUpdate?.({ text: JSON.stringify(receipt), details: { ...receipt, windowsSsh } }); }
     catch { /* Progress observers do not participate in the launch. */ }
@@ -1409,7 +1493,7 @@ export async function executeWindowsCommand(params, {
     } catch (error) {
       if (error instanceof Error) {
         error.resultDetails ??= { windowsSsh };
-        if (mode === "background" && phase !== "cleanupMs" && !error.resultDetails.job_id) {
+        if (detached && phase !== "cleanupMs" && !error.resultDetails.job_id) {
           const receipt = launchReceipt(phase === "executionMs" ? "unknown" : "not_launched");
           error.resultDetails = { ...error.resultDetails, ...receipt };
           error.message = JSON.stringify(receipt) + "\n" + error.message;
@@ -1435,8 +1519,9 @@ export async function executeWindowsCommand(params, {
   } else {
     const stagedWrapper = mode === "desktop"
       ? buildDesktopWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, timeoutSeconds, shellExe, selfDelete: true })
-      : mode === "background"
-        ? buildBackgroundWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, shellExe, selfDelete: true })
+      : detached
+        ? buildBackgroundWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, shellExe,
+          selfDelete: true, daemon: mode === "daemon" })
         : buildHeadlessWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, selfDelete: true });
 
     const wrapperId = requestedJob === undefined ? runId : "pi-" + randomBytes(6).toString("hex");
@@ -1499,7 +1584,7 @@ export async function executeWindowsCommand(params, {
     lastUpdate = performance.now();
     try {
       const update = output.snapshot();
-      if (mode === "background") {
+      if (detached) {
         const receipt = launchReceipt("starting");
         onUpdate?.({ text: [JSON.stringify(receipt), update.text].filter(Boolean).join("\n"),
           details: { ...update.details, ...receipt, windowsSsh } });
@@ -1525,7 +1610,7 @@ export async function executeWindowsCommand(params, {
   let snapshot;
   try {
     output = createOutput();
-    if (mode !== "background") onUpdate?.();
+    if (!detached) onUpdate?.();
     result = await runTransport("executionMs", () => runAuthenticatedProcess(spawnProcess, "ssh", sshArgs, {
       signal,
       timeoutSeconds: remainingTime(),
@@ -1542,7 +1627,7 @@ export async function executeWindowsCommand(params, {
 
   const { exitCode: code, exitSignal, outcome } = result;
   let diagnosis = "";
-  if (mode === "background" && (outcome !== "exited" || code !== 0)) {
+  if (detached && (outcome !== "exited" || code !== 0)) {
     // Leave any launched job reachable by the ID issued before dispatch.
     await discardStagedWrapper();
   } else if (outcome === "timeout" || outcome === "idle_timeout" || outcome === "aborted") {
@@ -1570,7 +1655,7 @@ export async function executeWindowsCommand(params, {
 
   if (outcome === "exited" && code === 0) {
     rememberTargetConnection(hostDefaults, { host, user, port });
-    if (mode === "background") {
+    if (detached) {
       details.job_id = runId;
       const marker = /^__PI_WINDOWS_JOB__(.*)$/m.exec(snapshot.text);
       let receipt = { status: "unknown", exit_code: null };
@@ -1610,7 +1695,7 @@ export async function executeWindowsCommand(params, {
   }
 
   let receiptText;
-  if (mode === "background") {
+  if (detached) {
     const receipt = launchReceipt("unknown");
     Object.assign(details, receipt);
     receiptText = JSON.stringify(receipt);

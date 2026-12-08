@@ -63,15 +63,16 @@ Send the whole script in one tool call. In JSON, `\n` encodes a line break and `
 | `headless` | In the SSH session. This is the default. | Checks and commands that finish within the request. |
 | `desktop` | In the active logged-in Windows session. | A screenshot or automation that needs the interactive desktop. The Windows account needs permission to launch the scheduled task in that session. |
 | `background` | In a detached Windows process under the SSH account, launched through WMI. | Builds and other long jobs whose output you want to retrieve after SSH disconnects. |
+| `daemon` | In a detached Windows process with its native descendants tracked in a Windows job object. | Launchers that return while the process they started keeps running. The job stays running until its tracked children exit or you cancel it. |
 
 Pass exactly one of `script` or `script_file` when starting a command. Use `cwd` for its working directory on Windows. The default is `C:\Temp\pi`. Set `shell: "pwsh"` to run the script with PowerShell 7 if it is installed on the target.
 
-For a long task, start with `mode: "background"` and keep the returned `job_id`. Call `run_windows_command` again with the same `host`, the job ID, and one of these `job_action` values. Job actions use the ID in place of a script.
+Start a long task with `mode: "background"` or a daemon with `mode: "daemon"`. Both return a `job_id`. Daemon mode starts on demand. Configure a Windows startup task separately if you need the process to relaunch after a reboot. Call `run_windows_command` with the same `host` and one of these `job_action` values.
 
 - `status` returns the current state and a final exit code when available. A new job can report `starting` while PowerShell initializes.
 - `output` returns a page of stdout and stderr. Pass the returned `next_stdout_offset` and `next_stderr_offset` as `stdout_offset` and `stderr_offset` on the next call.
 - `wait` waits up to `wait_timeout` seconds and returns the current state.
-- `cancel` stops the tracked process tree. If your script starts a long-running service, keep it in the foreground of the background script so it stays under the job ID.
+- `cancel` stops the tracked process tree.
 
 `timeout` limits the elapsed run time of a tool call. `idle_timeout` limits how long a foreground command may go without output. Both use seconds. Use a job ID and later polling when the work should outlive the call that started it.
 
@@ -113,7 +114,7 @@ Both functions accept a second options object with `signal` for cancellation, `c
 ├── package.json              # Package exports, Node requirement, and test command
 ├── LICENSE                   # License notice
 └── test/
-    └── windows-ssh.test.mjs  # Fake transport fixtures and a live reconnect regression
+    └── windows-ssh.test.mjs  # Fake transport fixtures and opt-in Windows integration tests
 ```
 
-Run `npm test` for the offline suite. To test background job reconnection against a Windows OpenSSH test host, set `PI_WINDOWS_TEST_HOST` and optionally `PI_WINDOWS_TEST_USER`.
+Run `npm test` for the offline suite. Set `PI_WINDOWS_TEST_HOST` and optionally `PI_WINDOWS_TEST_USER` to test against a Windows OpenSSH host.
