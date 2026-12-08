@@ -533,9 +533,20 @@ export function buildBackgroundWrapper({
     "  exit 2",
     "}",
     `$__piRunner = ${psSingleQuote(runnerPath)}`,
-    `[System.IO.File]::WriteAllBytes($__piRunner, [Convert]::FromBase64String(${psSingleQuote(innerB64)}))`,
-    `[IO.File]::WriteAllBytes(${psSingleQuote(jobBase + ".control.ps1")}, [Convert]::FromBase64String(${psSingleQuote(controllerB64)}))`,
     "try {",
+    `  $__claim = ${psSingleQuote(jobBase + ".launch")}`,
+    `  $__controller = ${psSingleQuote(jobBase + ".control.ps1")}`,
+    "  $__previousLaunch = [IO.File]::Exists($__controller)",
+    "  if (-not $__previousLaunch) {",
+    "    try { [IO.File]::Open($__claim, 'CreateNew', 'Write', 'None').Dispose() }",
+    "    catch [IO.IOException] { if (-not [IO.File]::Exists($__claim)) { throw }; $__previousLaunch = $true }",
+    "  }",
+    "  if ($__previousLaunch) {",
+    "    Write-Output ('__PI_WINDOWS_JOB__' + (@{status='existing';exit_code=$null} | ConvertTo-Json -Compress))",
+    "    return",
+    "  }",
+    `  [System.IO.File]::WriteAllBytes($__piRunner, [Convert]::FromBase64String(${psSingleQuote(innerB64)}))`,
+    `  [IO.File]::WriteAllBytes($__controller, [Convert]::FromBase64String(${psSingleQuote(controllerB64)}))`,
     `  $__proc = Start-Process -FilePath ${psSingleQuote(shellExe)} -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$__piRunner) -WorkingDirectory $__piCwd -WindowStyle Hidden -PassThru`,
     "  $__deadline = (Get-Date).AddMilliseconds(1500)",
     `  while (-not (Test-Path -LiteralPath ${psSingleQuote(pidPath)}) -and -not (Test-Path -LiteralPath ${psSingleQuote(rcPath)}) -and (Get-Date) -lt $__deadline) { Start-Sleep -Milliseconds 100 }`,
@@ -904,7 +915,7 @@ async function planDownload(source, target, recursive, steps) {
   const previous = await fileInfo(target, lstat);
   if (incoming.isDirectory() && recursive) {
     if (previous && !previous.isDirectory()) throw new Error("Expected a directory at " + target);
-    const children = await readdir(source);
+    const children = (await readdir(source)).sort();
     const childSteps = previous ? steps : [];
     for (const child of children) {
       await planDownload(join(source, child), join(target, child), recursive, childSteps);
@@ -940,7 +951,7 @@ async function stageDownload(destination, recursive) {
   const publish = async (signal) => {
     const steps = [];
     if (directoryTarget) {
-      for (const entry of await readdir(path)) {
+      for (const entry of (await readdir(path)).sort()) {
         await planDownload(join(path, entry), join(resolved, entry), recursive, steps);
       }
     } else {
@@ -1059,7 +1070,8 @@ export async function executeWindowsCopy(params, {
         ? "File transfer aborted"
         : result.outcome === "timeout" || result.outcome === "idle_timeout"
           ? `File transfer timed out after ${timeoutSeconds} seconds`
-          : `scp exited with code ${result.exitCode}`;
+          : result.outcome === "signaled" ? `scp terminated by signal ${result.exitSignal}`
+            : `scp exited with code ${result.exitCode}`;
       if (!userExplicit && user === undefined && /Permission denied/i.test(snapshot.text)) {
         status += ". Note: 'user' was omitted so scp used your local Linux username; pass the Windows SSH username via 'user'.";
       }
@@ -1187,7 +1199,7 @@ export async function executeWindowsCommand(params, {
 } = {}) {
   const { host, user, port, userExplicit, reusedUser } = resolveTargetConnection(params, hostDefaults);
   if (signal?.aborted) throw new Error("Windows command aborted");
-  if (params?.job_action !== undefined || params?.job_id !== undefined) {
+  if (params?.job_action !== undefined) {
     return windowsJobAction(params, { host, user, port, hostDefaults, controlBaseDir, signal, spawnProcess });
   }
   if ([params?.stdout_offset, params?.stderr_offset, params?.max_bytes, params?.wait_timeout].some((value) => value !== undefined)) {
@@ -1195,6 +1207,11 @@ export async function executeWindowsCommand(params, {
   }
 
   const mode = validateMode(params?.mode);
+  const requestedJob = params?.job_id;
+  if (requestedJob !== undefined && (mode !== "background" || typeof requestedJob !== "string" ||
+      !/^pi-[a-f0-9]{12}$/.test(requestedJob))) {
+    throw new Error("To supply job_id without job_action, use mode 'background' and a pi- identifier with 12 lowercase hex digits");
+  }
   const shellExe = validateShellExecutable(params?.shell);
   const remoteCwd = params?.cwd === undefined
     ? DEFAULT_WINDOWS_STAGE_DIR
@@ -1251,7 +1268,7 @@ export async function executeWindowsCommand(params, {
     throw new Error(WINDOWS_CMD_SUBSHELL_ERROR);
   }
 
-  const runId = makeRunId();
+  const runId = requestedJob ?? makeRunId();
   const stageDir = DEFAULT_WINDOWS_STAGE_DIR;
   const controlPath = controlSocketPath({ host, user, port, baseDir: controlBaseDir });
 
@@ -1269,12 +1286,25 @@ export async function executeWindowsCommand(params, {
     ...(inlineEncoded !== null ? { encodedCommandChars: inlineEncoded.length } : {}),
   };
   const windowsSsh = { host, user, mode, runId, reusedUser, transport, ...(mode === "background" ? { job_id: runId } : {}) };
+  const launchReceipt = (status) => ({ job_id: runId, status, exit_code: null, host, user, port });
+  if (mode === "background") {
+    const receipt = launchReceipt("starting");
+    try { onUpdate?.({ text: JSON.stringify(receipt), details: { ...receipt, windowsSsh } }); }
+    catch { /* Progress observers do not participate in the launch. */ }
+  }
   const runTransport = async (phase, operation) => {
     const start = performance.now();
     try {
       return await operation();
     } catch (error) {
-      if (error instanceof Error) error.resultDetails ??= { windowsSsh };
+      if (error instanceof Error) {
+        error.resultDetails ??= { windowsSsh };
+        if (mode === "background" && phase !== "cleanupMs" && !error.resultDetails.job_id) {
+          const receipt = launchReceipt(phase === "executionMs" ? "unknown" : "not_launched");
+          error.resultDetails = { ...error.resultDetails, ...receipt };
+          error.message = JSON.stringify(receipt) + "\n" + error.message;
+        }
+      }
       throw error;
     } finally {
       transport[phase] = performance.now() - start;
@@ -1299,7 +1329,8 @@ export async function executeWindowsCommand(params, {
         ? buildBackgroundWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, shellExe, selfDelete: true })
         : buildHeadlessWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, selfDelete: true });
 
-    wrapRemotePath = `${stageDir}\\wrap-${runId}.ps1`;
+    const wrapperId = requestedJob === undefined ? runId : "pi-" + randomBytes(6).toString("hex");
+    wrapRemotePath = `${stageDir}\\wrap-${wrapperId}.ps1`;
     const mkdirEncoded = encodePowerShellCommand(
       `$null=New-Item -ItemType Directory -Force -Path ${psSingleQuote(stageDir)}`,
     );
@@ -1314,12 +1345,13 @@ export async function executeWindowsCommand(params, {
         throw new Error(`Failed to prepare remote staging directory ${stageDir}: ${mkdirRes.stderr || `ssh exit ${mkdirRes.exitCode}`}`);
       }
     });
-    const localDir = await mkdtemp(join(controlBaseDir, "pi-win-stage-"));
+    const localDir = await runTransport("localStageMs", () => mkdtemp(join(controlBaseDir, "pi-win-stage-")));
     const localTemp = join(localDir, "wrapper.ps1");
     let uploadAttempted = false;
     try {
       remainingTime();
-      await localIo(() => writeTempFile(localTemp, "\uFEFF" + stagedWrapper, { encoding: "utf8", mode: 0o600, flag: "wx", signal: fileSignal }));
+      await runTransport("localWriteMs", () => localIo(() =>
+        writeTempFile(localTemp, "\uFEFF" + stagedWrapper, { encoding: "utf8", mode: 0o600, flag: "wx", signal: fileSignal })));
       const scpArgs = buildScpArgs({
         host, user, port, controlPath,
         direction: "upload",
@@ -1356,7 +1388,12 @@ export async function executeWindowsCommand(params, {
     timer = undefined;
     lastUpdate = performance.now();
     try {
-      onUpdate?.(output.snapshot());
+      const update = output.snapshot();
+      if (mode === "background") {
+        const receipt = launchReceipt("starting");
+        onUpdate?.({ text: [JSON.stringify(receipt), update.text].filter(Boolean).join("\n"),
+          details: { ...update.details, ...receipt, windowsSsh } });
+      } else onUpdate?.(update);
     } catch {
       // Ignore errors from progress observers.
     }
@@ -1378,7 +1415,7 @@ export async function executeWindowsCommand(params, {
   let snapshot;
   try {
     output = createOutput();
-    onUpdate?.();
+    if (mode !== "background") onUpdate?.();
     result = await runTransport("executionMs", () => spawnProcess("ssh", sshArgs, {
       signal,
       timeoutSeconds: remainingTime(),
@@ -1395,7 +1432,10 @@ export async function executeWindowsCommand(params, {
 
   const { exitCode: code, exitSignal, outcome } = result;
   let diagnosis = "";
-  if (outcome === "timeout" || outcome === "idle_timeout" || outcome === "aborted") {
+  if (mode === "background" && (outcome !== "exited" || code !== 0)) {
+    // Leave any launched job reachable by the ID issued before dispatch.
+    await discardStagedWrapper();
+  } else if (outcome === "timeout" || outcome === "idle_timeout" || outcome === "aborted") {
     // Run bounded diagnostic + cleanup pass to prevent orphaned remote processes.
     try {
       const cleanupEncoded = encodePowerShellCommand(buildCleanupScript({ runId, stageDir, wrapRemotePath }));
@@ -1423,7 +1463,16 @@ export async function executeWindowsCommand(params, {
     if (mode === "background") {
       details.job_id = runId;
       const marker = /^__PI_WINDOWS_JOB__(.*)$/m.exec(snapshot.text);
-      const receipt = marker ? JSON.parse(marker[1]) : { status: "starting", exit_code: null };
+      let receipt = { status: "unknown", exit_code: null };
+      if (marker) {
+        try {
+          const candidate = JSON.parse(marker[1]);
+          if (candidate && ["starting", "running", "existing", "completed", "failed", "lost"].includes(candidate.status) &&
+              (["completed", "failed"].includes(candidate.status) ? Number.isSafeInteger(candidate.exit_code) : candidate.exit_code === null)) {
+            receipt = { status: candidate.status, exit_code: candidate.exit_code };
+          }
+        } catch { /* The job remains addressable by ID. */ }
+      }
       details.status = receipt.status;
       details.exit_code = receipt.exit_code;
       const text = marker ? snapshot.text.replace(marker[0], "").trim() : snapshot.text;
@@ -1450,6 +1499,12 @@ export async function executeWindowsCommand(params, {
     status = `Windows command exited with code ${code}`;
   }
 
-  const text = [snapshot.text, diagnosis, status].filter(Boolean).join("\n\n");
+  let receiptText;
+  if (mode === "background") {
+    const receipt = launchReceipt("unknown");
+    Object.assign(details, receipt);
+    receiptText = JSON.stringify(receipt);
+  }
+  const text = [receiptText, snapshot.text, diagnosis, status].filter(Boolean).join("\n\n");
   throw Object.assign(new Error(text), { resultDetails: details });
 }

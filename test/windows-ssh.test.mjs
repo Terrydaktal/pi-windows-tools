@@ -176,7 +176,9 @@ test("recursive downloads privately stage whole trees and validate all wildcard 
   assert.equal(progress.at(-1).details.windowsCopy.phase, "publish");
 });
 
-test("failed publication rolls back entries already delivered from the same wildcard transfer", async (t) => {
+test("failed publication rolls back entries already delivered from the same wildcard transfer", {
+  skip: process.getuid?.() === 0 ? "requires ordinary directory permissions" : false,
+}, async (t) => {
   const options = await fixture(t);
   const target = join(options.cwd, "incoming");
   const later = join(target, "later");
@@ -230,6 +232,49 @@ test("background execution stages the wrapper and returns a job receipt", async 
   assert.equal(result.details.windowsSsh.transport.kind, "staged");
   assert.equal(result.details.job_id, jobId);
   assert.deepEqual(JSON.parse(result.text), { job_id: jobId, status: "running", exit_code: null });
+});
+
+test("an interrupted background launch exposes the caller-issued handle for reconnecting", async (t) => {
+  const options = await fixture(t);
+  const jobId = "pi-0123456789ab";
+  const updates = [];
+  let stagedPath;
+  let dispatchCount = 0;
+  const deps = {
+    ...options,
+    onUpdate: (result) => updates.push(result),
+    spawnProcess: async (command, args, { onData }) => {
+      assert.equal(updates[0].details.job_id, jobId);
+      const target = args.at(-1);
+      if (command === "scp") {
+        stagedPath = target;
+        assert.doesNotMatch(stagedPath, new RegExp(jobId));
+        const wrapper = await readFile(args.at(-2), "utf8");
+        assert.match(wrapper, /Open\(\$__claim, 'CreateNew', 'Write', 'None'\)/);
+        assert.match(wrapper, /status='existing'/);
+        assert.ok(wrapper.includes("bg-" + jobId + ".control.ps1"));
+      } else if (target.includes("-File") && target.includes("wrap-")) {
+        dispatchCount++;
+        return { outcome: "exited", exitCode: 255 };
+      } else if (target.includes(".control.ps1 status")) {
+        onData(Buffer.from(JSON.stringify({
+          state: "running", exit_code: null,
+          stdout: { length: 0, data: "" }, stderr: { length: 0, data: "" },
+        })), "stdout");
+      }
+      return success;
+    },
+  };
+  await assert.rejects(executeWindowsCommand({ host, mode: "background", job_id: jobId, script: "Get-Date" }, deps), (error) => {
+    assert.equal(error.resultDetails.job_id, jobId);
+    assert.equal(error.resultDetails.status, "unknown");
+    assert.deepEqual(error.resultDetails.shellExit, { code: 255, outcome: "exited" });
+    assert.equal(JSON.parse(error.message.split("\n")[0]).job_id, jobId);
+    return true;
+  });
+  const recovered = await executeWindowsCommand({ host, job_id: jobId, job_action: "status" }, deps);
+  assert.equal(recovered.details.status, "running");
+  assert.equal(dispatchCount, 1);
 });
 
 test("background output reports byte cursors at the last complete Unicode character", async (t) => {
