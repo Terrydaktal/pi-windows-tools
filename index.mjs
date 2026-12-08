@@ -26,7 +26,9 @@ const SSH_CONTROL_PERSIST_SECONDS = 120;
 const SSH_DIRECT_CONNECTION_OPTIONS = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 const SSH_AUTH_DENIED = /^[^\r\n]+@[^\r\n]+: Permission denied \([a-z,-]+\)\.?$/im;
 const STREAM_TAIL_BYTES = 50 * 1024;
+const SESSION_IDLE_MS = 120000;
 const WINDOWS_PRIVATE_DIR = "(Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PiWindowsTools')";
+const windowsSessions = new Map();
 
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
 
@@ -577,6 +579,7 @@ export function buildBackgroundWrapper({
   shellExe = "powershell.exe",
   selfDelete = false,
   daemon = false,
+  waitForDaemonChildren = true,
 }) {
   const runnerPath = `${stageDir}\\bg-${runId}.ps1`;
   const pidPath = `${stageDir}\\bg-${runId}.pid`;
@@ -619,7 +622,7 @@ export function buildBackgroundWrapper({
     "    else { $__piOut.WriteLine([string]$_) }",
     "  }",
     "  if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $__piExit = [int]$global:LASTEXITCODE }",
-    ...(daemon ? [
+    ...(daemon && waitForDaemonChildren ? [
       "  if ($__piExit -eq 0) {",
       "    while ([PiDaemonJob]::ActiveProcesses($__daemonJob) -gt 1) { Start-Sleep -Milliseconds 250 }",
       "  }",
@@ -1403,7 +1406,7 @@ async function windowsJobIndex(params, target, options) {
     "$rows = [Collections.Generic.List[object]]::new()",
     "if (Test-Path -LiteralPath $stage -PathType Container) {",
     "  $files = @(Get-ChildItem -LiteralPath $stage -Filter $filter -File | Where-Object { $_.Name -cmatch '^bg-pi-[0-9a-f]{12}\\.control\\.ps1$' } | Sort-Object LastWriteTimeUtc, Name -Descending)",
-    ...(prune ? [`  $cutoff = [DateTime]::UtcNow.AddSeconds(-${age})`] : []),
+    ...(prune ? [`  $cutoff = [DateTime]::UtcNow.AddSeconds(-${age})`, `  $private = ${WINDOWS_PRIVATE_DIR}`] : []),
     `  foreach ($file in @($files | Select-Object -Skip ${offset}${prune ? "" : ` -First ${limit}`})) {`,
     "    $base = Join-Path $stage $file.Name.Substring(0, $file.Name.Length - '.control.ps1'.Length)",
     "    $row = [ordered]@{ job_id = $file.Name.Substring(3, 15); status = 'unknown'; exit_code = $null; created_at = $file.LastWriteTimeUtc.ToString('o') }",
@@ -1416,6 +1419,10 @@ async function windowsJobIndex(params, target, options) {
       '      $members = @("$base.out", "$base.err", "$base.rc", "$base.cancelled", "$base.identity", "$base.spawned", $file.FullName)',
       "      $recent = $members | Where-Object { [IO.File]::Exists($_) -and [IO.File]::GetLastWriteTimeUtc($_) -gt $cutoff } | Select-Object -First 1",
       "      if ($recent) { continue }",
+      "      if ([IO.Directory]::Exists($private)) {",
+      '        Get-ChildItem -LiteralPath $private -Filter "bg-$($row.job_id).session-*" -File |',
+      "          Where-Object { $_.Name -cmatch '^bg-pi-[a-f0-9]{12}\\.session-pi-[a-f0-9]{12}\\.(request|tmp|ps1|out|err|rc|rc\\.tmp)$' } | Remove-Item -Force",
+      "      }",
       "      # Remove the launch claim last so a retry cannot race removal of the old runner.",
       "      foreach ($suffix in @('out','err','ps1.user.ps1','ps1','pid','rc.tmp','identity.tmp','spawned.tmp','control.ps1.tmp','rc','cancelled','identity','spawned','control.ps1','launch')) {",
       '        $path = "$base.$suffix"',
@@ -1499,6 +1506,163 @@ async function captureWindowsDesktop(params, { target, controlBaseDir, makeRunId
   }
 }
 
+function windowsSessionWorker() {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$__idleLimit = " + SESSION_IDLE_MS,
+    "$__encoding = [Text.UTF8Encoding]::new($false)",
+    "$__scriptEncoding = [Text.UTF8Encoding]::new($true)",
+    `$__stage = ${psSingleQuote(DEFAULT_WINDOWS_STAGE_DIR)}`,
+    `$__mailbox = ${WINDOWS_PRIVATE_DIR}`,
+    "$null = [IO.Directory]::CreateDirectory($__mailbox)",
+    '$__filter = "bg-$env:PI_WIN_RUN_ID.session-*.request"',
+    "$__runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()",
+    "$__runspace.Open()",
+    "$__ps = [System.Management.Automation.PowerShell]::Create(); $__ps.Runspace = $__runspace",
+    "try {",
+    "  $null = $__ps.AddCommand('Set-Location').AddParameter('LiteralPath', $__stage).AddParameter('ErrorAction', 'Stop').Invoke()",
+    "  $__deadline = [DateTime]::UtcNow.AddMilliseconds($__idleLimit)",
+    "  while ([DateTime]::UtcNow -lt $__deadline) {",
+    "    $__file = Get-ChildItem -LiteralPath $__mailbox -File -Filter $__filter | Sort-Object CreationTimeUtc, Name | Select-Object -First 1",
+    "    if (-not $__file) { Start-Sleep -Milliseconds 100; continue }",
+    "    $__base = $__file.FullName.Substring(0, $__file.FullName.Length - '.request'.Length)",
+    '    $__script = "$__base.ps1"',
+    "    $__code = 0; $__stdout = ''; $__stderr = ''",
+    "    try {",
+    "      $__request = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($__file.FullName)) -ErrorAction Stop",
+    "      $__ps.Commands.Clear(); $__ps.Streams.ClearStreams()",
+    "      $__runspace.SessionStateProxy.SetVariable('LASTEXITCODE', 0)",
+    "      if ($__request.cwd) {",
+    "        $null = $__ps.AddCommand('Set-Location').AddParameter('LiteralPath', $__request.cwd).AddParameter('ErrorAction', 'Stop').AddStatement()",
+    "      }",
+    // Invoke a file in the persistent scope so an explicit `exit` sets LASTEXITCODE.
+    "      [IO.File]::WriteAllText($__script, $__request.script, $__scriptEncoding)",
+    "      $null = $__ps.AddCommand($__script, $false)",
+    "      $__stdout = $__ps.Invoke() | Out-String -Width 4096",
+    "      $__stderr = $__ps.Streams.Error | Out-String -Width 4096",
+    "      $__code = [int]$__runspace.SessionStateProxy.GetVariable('LASTEXITCODE')",
+    "      if ($__code -eq 0 -and $__ps.Streams.Error.Count) { $__code = 1 }",
+    "    } catch { $__stderr += ($_ | Out-String); $__code = 1 }",
+    "    finally { Remove-Item -LiteralPath $__script -Force -ErrorAction SilentlyContinue }",
+    "    if ($__stdout.Length -gt 51200) { $__stdout = $__stdout.Substring($__stdout.Length - 51200) }",
+    "    if ($__stderr.Length -gt 51200) { $__stderr = $__stderr.Substring($__stderr.Length - 51200) }",
+    '    [IO.File]::WriteAllText("$__base.out", $__stdout, $__encoding)',
+    '    [IO.File]::WriteAllText("$__base.err", $__stderr, $__encoding)',
+    "    Remove-Item -LiteralPath $__file.FullName -Force",
+    '    [IO.File]::WriteAllText("$__base.rc.tmp", [string]$__code); [IO.File]::Move("$__base.rc.tmp", "$__base.rc")',
+    "    $__deadline = [DateTime]::UtcNow.AddMilliseconds($__idleLimit)",
+    "  }",
+    "} finally { $__ps.Dispose(); $__runspace.Dispose() }",
+  ].join("\n");
+}
+
+export async function closeWindowsSessions(sessions) {
+  await Promise.allSettled([...sessions.values()].map((session) => session.close()));
+}
+
+function windowsSessionKey(target, shell) {
+  return JSON.stringify([target.host, target.user, target.port, shell ?? "powershell"]);
+}
+
+async function executeInWindowsSession({ target, shell, script, remoteCwd, settings, sessionStore, runId, reusedUser,
+  hostDefaults, createOutput, onUpdate, spawnProcess, controlBaseDir }) {
+  const key = windowsSessionKey(target, shell);
+  const instant = performance.now();
+  const remaining = () => {
+    if (!settings.timeoutSeconds) return 0;
+    const seconds = settings.timeoutSeconds - (performance.now() - instant) / 1000;
+    if (seconds <= 0) throw new Error("Stateful Windows command timed out");
+    return seconds;
+  };
+  const options = { hostDefaults, createOutput, spawnProcess, controlBaseDir };
+  const run = (params, extra = {}) => executeWindowsCommand({ ...target, shell, ...params }, { ...options, ...extra });
+  let session = sessionStore.get(key);
+  if (session?.busy) throw new Error("This Windows session is busy. Send stateful commands in sequence.");
+  if (!session) {
+    session = { id: runId, started: false };
+    session.close = async () => {
+      if (sessionStore.get(key) === session) sessionStore.delete(key);
+      try {
+        await run({ job_id: session.id, job_action: "cancel", timeout: CLEANUP_TIMEOUT_SECONDS });
+      } catch (error) {
+        if (!error.message.includes("identity is still being published")) throw error;
+        await run({ job_id: session.id, job_action: "wait", wait_timeout: 3, timeout: CLEANUP_TIMEOUT_SECONDS });
+        await run({ job_id: session.id, job_action: "cancel", timeout: CLEANUP_TIMEOUT_SECONDS });
+      }
+    };
+    sessionStore.set(key, session);
+  }
+  session.busy = true;
+  let reused = session.started;
+  let requestPathExpression;
+  try {
+    if (reused) {
+      const status = await run({ job_id: session.id, job_action: "status", timeout: remaining() }, { signal: settings.signal });
+      if (!["starting", "running"].includes(status.details.status)) {
+        session.id = runId;
+        session.started = false;
+        reused = false;
+      }
+    }
+    if (!session.started) {
+      const launcher = await run({ job_id: session.id, mode: "daemon", script: windowsSessionWorker(), timeout: remaining() },
+        { signal: settings.signal, waitForDaemonChildren: false });
+      if (!["starting", "running"].includes(launcher.details.status)) throw new Error(launcher.text);
+      session.started = true;
+    }
+
+    const base = `${DEFAULT_WINDOWS_STAGE_DIR}\\bg-${session.id}`;
+    const requestName = `bg-${session.id}.session-${runId}`;
+    requestPathExpression = `Join-Path ${WINDOWS_PRIVATE_DIR} ${psSingleQuote(requestName)}`;
+    const request = JSON.stringify({ script, cwd: remoteCwd });
+    const waiter = [
+      "$ErrorActionPreference = 'Stop'",
+      `$base = ${psSingleQuote(base)}`,
+      JOB_STATE,
+      `$null = [IO.Directory]::CreateDirectory(${WINDOWS_PRIVATE_DIR})`,
+      `$request = ${requestPathExpression}`,
+      `[IO.File]::WriteAllText("$request.tmp", ${psSingleQuote(request)})`,
+      '[IO.File]::Move("$request.tmp", "$request.request")',
+      'while (-not [IO.File]::Exists("$request.rc")) {',
+      "  $state = Read-JobState",
+      "  if ($state.process) { $state.process.Dispose() }",
+      "  if ($state.state -notin @('starting','running')) { throw 'The Windows runspace stopped.' }",
+      "  Start-Sleep -Milliseconds 150",
+      "}",
+      '[Console]::Out.Write([IO.File]::ReadAllText("$request.out"))',
+      '[Console]::Error.Write([IO.File]::ReadAllText("$request.err"))',
+      '$global:LASTEXITCODE = [int][IO.File]::ReadAllText("$request.rc")',
+      'Remove-Item -LiteralPath "$request.out", "$request.err", "$request.rc" -Force -ErrorAction SilentlyContinue',
+    ].join("\n");
+    try {
+      const result = await run({ script: waiter, timeout: remaining(), idle_timeout: settings.idleTimeoutSeconds },
+        { signal: settings.signal, onUpdate });
+      result.details.windowsSsh.session_id = session.id;
+      result.details.windowsSsh.reusedSession = reused;
+      result.details.windowsSsh.reusedUser = reusedUser;
+      return result;
+    } catch (error) {
+      if (error.resultDetails?.shellExit?.outcome === "exited" && error.resultDetails.shellExit.code !== 255 &&
+          !error.message.includes("The Windows runspace stopped.")) {
+        error.resultDetails.windowsSsh.session_id = session.id;
+        error.resultDetails.windowsSsh.reusedSession = reused;
+        error.resultDetails.windowsSsh.reusedUser = reusedUser;
+        throw error;
+      }
+      await session.close().catch(() => {});
+      throw error;
+    }
+  } finally {
+    session.busy = false;
+    if (!session.started && sessionStore.get(key) === session) sessionStore.delete(key);
+    if (requestPathExpression && !sessionStore.has(key)) {
+      const paths = ["tmp", "request", "ps1", "out", "err", "rc", "rc.tmp"].map(ext => `"$request.${ext}"`);
+      await run({ script: `$request = ${requestPathExpression}\nRemove-Item -LiteralPath ${paths.join(",")} -Force -EA SilentlyContinue`,
+        timeout: CLEANUP_TIMEOUT_SECONDS }).catch(() => {});
+    }
+  }
+}
+
 export async function executeWindowsCommand(params, {
   cwd = process.cwd(),
   signal,
@@ -1510,11 +1674,16 @@ export async function executeWindowsCommand(params, {
   unlinkTempFile = unlink,
   controlBaseDir = tmpdir(),
   hostDefaults,
+  sessionStore = windowsSessions,
+  waitForDaemonChildren = true,
   makeRunId = () => `pi-${randomBytes(6).toString("hex")}`,
 } = {}) {
   const { host, user, port, userExplicit, reusedUser } = resolveTargetConnection(params, hostDefaults);
   if (signal?.aborted) throw new Error("Windows command aborted");
+  const stateful = params?.session ?? false;
+  if (typeof stateful !== "boolean") throw new Error("session must be a boolean");
   if (params?.job_action !== undefined) {
+    if (stateful || params.session_action !== undefined) throw new Error("Session options cannot be combined with job_action");
     return windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess });
   }
   if ([params?.stdout_offset, params?.stderr_offset, params?.max_bytes, params?.wait_timeout,
@@ -1523,6 +1692,7 @@ export async function executeWindowsCommand(params, {
   }
 
   const mode = validateMode(params?.mode);
+  if (stateful && mode !== "headless") throw new Error("session requires headless mode");
   const detached = mode === "background" || mode === "daemon";
   const requestedJob = params?.job_id;
   if (requestedJob !== undefined && (!detached || typeof requestedJob !== "string" ||
@@ -1530,6 +1700,15 @@ export async function executeWindowsCommand(params, {
     throw new Error("To supply job_id without job_action, use mode 'background' or 'daemon' and a pi- identifier with 12 lowercase hex digits");
   }
   const shellExe = validateShellExecutable(params?.shell);
+  if (params?.session_action !== undefined) {
+    if (!stateful || params.session_action !== "close" || params.script !== undefined || params.script_file !== undefined) {
+      throw new Error("To close a Windows session, use session true and session_action 'close' without a script");
+    }
+    const session = sessionStore.get(windowsSessionKey({ host, user, port }, params.shell));
+    await session?.close();
+    return { text: session ? "Closed the Windows session." : "There is no open Windows session for this target.",
+      details: { session_id: session?.id, status: "closed" } };
+  }
   if (mode === "screenshot") {
     return captureWindowsDesktop(params, { target: { host, user, port }, controlBaseDir, makeRunId,
       signal, hostDefaults, spawnProcess, createOutput, onUpdate, writeTempFile, unlinkTempFile });
@@ -1591,6 +1770,12 @@ export async function executeWindowsCommand(params, {
 
   const runId = requestedJob ?? makeRunId();
   const stageDir = DEFAULT_WINDOWS_STAGE_DIR;
+  if (stateful) {
+    return executeInWindowsSession({ target: { host, user, port }, shell: params.shell, script: scriptContent,
+      remoteCwd: params.cwd === undefined ? undefined : remoteCwd, sessionStore, runId, reusedUser,
+      settings: { signal, timeoutSeconds: remainingTime(), idleTimeoutSeconds }, hostDefaults, createOutput,
+      onUpdate, spawnProcess, controlBaseDir });
+  }
 
   // Inline via -EncodedCommand for short headless scripts; stage the full wrapper .ps1
   // via scp whenever encoded length exceeds the safe Windows cmd.exe CLI limit (or desktop mode).
@@ -1647,7 +1832,7 @@ export async function executeWindowsCommand(params, {
       ? buildDesktopWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, timeoutSeconds, shellExe, selfDelete: true })
       : detached
         ? buildBackgroundWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, shellExe,
-          selfDelete: true, daemon: mode === "daemon" })
+          selfDelete: true, daemon: mode === "daemon", waitForDaemonChildren })
         : buildHeadlessWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, selfDelete: true });
 
     const wrapperId = requestedJob === undefined ? runId : "pi-" + randomBytes(6).toString("hex");

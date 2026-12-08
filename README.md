@@ -79,6 +79,8 @@ Start a long task with `mode: "background"` or a daemon with `mode: "daemon"`. B
 
 `timeout` limits the elapsed run time of a tool call. `idle_timeout` limits how long a foreground command may go without output. Both use seconds. Use a job ID and later polling when the work should outlive the call that started it.
 
+Pass `session: true` on sequential headless calls to keep the PowerShell working directory, variables and functions for the same target and shell. Session output arrives when the script finishes. The runspace closes after two idle minutes or when you call `session_action: "close"` with `session: true` and no script.
+
 ## Installation and library API
 
 The Linux client needs Node.js 22 or later and `ssh` and `scp` on `PATH`. The Windows target needs OpenSSH Server, PowerShell, and an account with permission to use `C:\Temp\pi` for staging and to access the files and commands you use. Configure key authentication and verify the host key before using the tools. The library uses noninteractive SSH connections.

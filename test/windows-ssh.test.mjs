@@ -475,3 +475,31 @@ test("a Windows daemon stays tracked after its script returns and cancel stops t
     script: `Write-Output ([bool](Get-Process -Id ${childId} -EA SilentlyContinue))` }, options);
   assert.equal(check.text.trim(), "False");
 });
+
+test("an opt-in Windows session retains the PowerShell function, environment and cwd until closed", {
+  skip: liveHost ? false : "Set PI_WINDOWS_TEST_HOST to run against Windows OpenSSH",
+  timeout: 45_000,
+}, async (t) => {
+  const user = process.env.PI_WINDOWS_TEST_USER;
+  const target = { host: liveHost, ...(user ? { user } : {}) };
+  const options = { ...await liveOptions(t), sessionStore: new Map() };
+  const close = () => executeWindowsCommand({ ...target, session: true, session_action: "close" }, options);
+  let id;
+  t.after(async () => {
+    await close();
+    if (id) await executeWindowsCommand({ ...target, job_action: "prune", job_id: id, older_than: 0 }, options);
+  });
+  const first = await executeWindowsCommand({ ...target, session: true,
+    script: '$env:PI_TEST_STATE="abc"; function Get-PiFixture { "fixture-function" }; Set-Location C:\\Windows; $PID' }, options);
+  id = first.details.windowsSsh.session_id;
+  await assert.rejects(executeWindowsCommand({ host: liveHost, session: true, script: "Write-Output before-exit; exit 7" }, options),
+    (error) => error.resultDetails?.shellExit?.code === 7 && error.message.includes("before-exit"));
+  const followup = await executeWindowsCommand({ host: liveHost, session: true, shell: "powershell",
+    script: '$PID; $env:PI_TEST_STATE; Get-PiFixture; (Get-Location).Path' }, options);
+  assert.equal(followup.details.windowsSsh.session_id, id);
+  assert.deepEqual(followup.text.trim().split(/\r?\n/), [first.text.trim(), "abc", "fixture-function", "C:\\Windows"]);
+  assert.equal((await close()).details.status, "closed");
+  const fresh = await executeWindowsCommand({ host: liveHost,
+    script: `Write-Output ([bool]$env:PI_TEST_STATE); Write-Output ([bool](Get-Process -Id ${Number(first.text.trim())} -EA SilentlyContinue))` }, options);
+  assert.deepEqual(fresh.text.trim().split(/\r?\n/), ["False", "False"]);
+});
