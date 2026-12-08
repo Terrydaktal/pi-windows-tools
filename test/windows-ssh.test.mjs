@@ -87,6 +87,33 @@ test("SSH retries the client login denial and never retries the same text from a
   assert.equal(attempts, 1);
 });
 
+test("desktop capture returns a PNG after the interactive task and cleans up its file", async (t) => {
+  const options = await fixture(t);
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3foAAAAASUVORK5CYII=";
+  const remotePath = "C:\\Users\\Fixture User\\AppData\\Local\\PiWindowsTools\\capture-pi-0123456789ab.png";
+  const calls = [];
+  const result = await executeWindowsCommand({ host, mode: "screenshot" }, {
+    ...options,
+    makeRunId: () => "pi-0123456789ab",
+    spawnProcess: async (command, args, { onData }) => {
+      calls.push(command);
+      if (calls.length === 3) onData(Buffer.from(`__PI_WIN_SCREENSHOT__${remotePath}\r\n`), "stdout");
+      if (command === "scp" && args.at(-2).includes("capture-")) {
+        assert.ok(args.at(-2).includes(remotePath.replaceAll("\\", "/")));
+        await writeFile(args.at(-1), Buffer.from(png, "base64"));
+      }
+      if (calls.length === 5) {
+        const cleanup = Buffer.from(args.at(-1).split(" ").at(-1), "base64").toString("utf16le");
+        assert.ok(cleanup.includes(`Remove-Item -LiteralPath ${psSingleQuote(remotePath)}`));
+      }
+      return success;
+    },
+  });
+  assert.deepEqual(calls, ["ssh", "scp", "ssh", "scp", "ssh"]);
+  assert.deepEqual(result.image, { mimeType: "image/png", data: png });
+  assert.equal(result.details.windowsSsh.mode, "screenshot");
+});
+
 test("idle timeout keeps injected capture details and runs cleanup with its own budget", async (t) => {
   const options = await fixture(t);
   const signal = new AbortController().signal;

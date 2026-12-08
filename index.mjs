@@ -26,6 +26,7 @@ const SSH_CONTROL_PERSIST_SECONDS = 120;
 const SSH_DIRECT_CONNECTION_OPTIONS = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 const SSH_AUTH_DENIED = /^[^\r\n]+@[^\r\n]+: Permission denied \([a-z,-]+\)\.?$/im;
 const STREAM_TAIL_BYTES = 50 * 1024;
+const WINDOWS_PRIVATE_DIR = "(Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PiWindowsTools')";
 
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
 
@@ -148,8 +149,8 @@ function validateShellExecutable(shell) {
 
 function validateMode(mode) {
   const resolved = mode ?? "headless";
-  if (!["headless", "desktop", "background", "daemon"].includes(resolved)) {
-    throw new Error("mode must be 'headless', 'desktop', 'background', or 'daemon'");
+  if (!["headless", "desktop", "background", "daemon", "screenshot"].includes(resolved)) {
+    throw new Error("mode must be 'headless', 'desktop', 'background', 'daemon', or 'screenshot'");
   }
   return resolved;
 }
@@ -802,7 +803,7 @@ export function formatTimeoutDiagnosis(report, { hadOutput = false, elapsedSecon
   if (suspiciousDialog || (quietTooLong && lowCpu)) {
     lines.push(
       "Hint: Remote process appears blocked on a hidden GUI dialog, UAC prompt, or invalid CLI flag. " +
-      "Inspect the executable type, flags, and window title above instead of retrying with a longer timeout.",
+      "Use mode 'screenshot' to capture the active Windows desktop and inspect the executable flags and window title above.",
     );
   }
   if (descendants.length) {
@@ -1438,6 +1439,66 @@ async function windowsJobIndex(params, target, options) {
   return { text: JSON.stringify(details), details };
 }
 
+async function captureWindowsDesktop(params, { target, controlBaseDir, makeRunId, signal, ...options }) {
+  if (params.script !== undefined || params.script_file !== undefined || params.cwd !== undefined) {
+    throw new Error("mode 'screenshot' takes the Windows target without a script or cwd");
+  }
+  const timeout = validateTimeout(params.timeout, DEFAULT_WINDOWS_TIMEOUT_SECONDS, "timeout");
+  const started = performance.now();
+  const name = `capture-${makeRunId()}.png`;
+  const profilePath = `(Join-Path ${WINDOWS_PRIVATE_DIR} ${psSingleQuote(name)})`;
+  const localDir = await mkdtemp(join(controlBaseDir, "pi-win-capture-"));
+  const localPath = join(localDir, "desktop.png");
+  const capture = [
+    "$ErrorActionPreference = 'Stop'",
+    `$null = [IO.Directory]::CreateDirectory(${WINDOWS_PRIVATE_DIR})`,
+    `$path = ${profilePath}`,
+    "Add-Type -AssemblyName System.Windows.Forms, System.Drawing",
+    "$area = [Windows.Forms.SystemInformation]::VirtualScreen",
+    "if ($area.Width -lt 1 -or $area.Height -lt 1 -or [long]$area.Width * $area.Height -gt 64000000) { throw 'Unsupported desktop size.' }",
+    "$screen = [Drawing.Bitmap]::new($area.Width, $area.Height, [Drawing.Imaging.PixelFormat]::Format24bppRgb)",
+    "try {",
+    "  $graphics = [Drawing.Graphics]::FromImage($screen)",
+    "  try { $graphics.CopyFromScreen($area.Left, $area.Top, 0, 0, $area.Size) } finally { $graphics.Dispose() }",
+    "  $scale = [Math]::Min(1.0, [Math]::Min(1920.0 / $area.Width, 1080.0 / $area.Height))",
+    "  $scaled = [Drawing.Bitmap]::new($screen, [Math]::Max(1,[int]($area.Width * $scale)), [Math]::Max(1,[int]($area.Height * $scale)))",
+    "  try { $scaled.Save($path, [Drawing.Imaging.ImageFormat]::Png) } finally { $scaled.Dispose() }",
+    "} finally { $screen.Dispose() }",
+    "Write-Output ('__PI_WIN_SCREENSHOT__' + $path)",
+  ].join("\n");
+  const execution = { ...options, controlBaseDir, signal };
+  const shell = params.shell;
+  let remotePath;
+  try {
+    const captured = await executeWindowsCommand({ ...target, shell, mode: "desktop", script: capture,
+      timeout, idle_timeout: params.idle_timeout }, execution);
+    const path = /^__PI_WIN_SCREENSHOT__([^\r\n]+)$/m.exec(captured.text)?.[1];
+    if (!path || !/^[a-z]:\\/i.test(path) || !path.endsWith(`\\PiWindowsTools\\${name}`)) {
+      throw new Error("Windows desktop capture did not report its output file");
+    }
+    remotePath = path;
+    const remaining = timeout && timeout - (performance.now() - started) / 1000;
+    if (timeout && remaining <= 0) throw new Error("Windows desktop capture timed out");
+    await executeWindowsCopy({ ...target, direction: "download", remote_path: remotePath, local_path: localPath,
+      timeout: remaining }, { ...options, signal });
+    if ((await stat(localPath)).size > 9 * 1024 * 1024) throw new Error("Windows desktop capture exceeded the image size limit");
+    const png = await readFile(localPath, { signal });
+    if (png.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
+      throw new Error("Windows desktop capture did not produce a PNG image");
+    }
+    return {
+      text: "Captured the active Windows desktop.",
+      image: { mimeType: "image/png", data: png.toString("base64") },
+      details: { ...captured.details, windowsSsh: { ...captured.details.windowsSsh, mode: "screenshot" } },
+    };
+  } finally {
+    const script = `Remove-Item -LiteralPath ${remotePath ? psSingleQuote(remotePath) : profilePath} -Force -EA SilentlyContinue`;
+    await executeWindowsCommand({ ...target, shell, script, timeout: CLEANUP_TIMEOUT_SECONDS },
+      { ...options, controlBaseDir, onUpdate: undefined }).catch(() => {});
+    await rm(localDir, { recursive: true, force: true });
+  }
+}
+
 export async function executeWindowsCommand(params, {
   cwd = process.cwd(),
   signal,
@@ -1469,6 +1530,10 @@ export async function executeWindowsCommand(params, {
     throw new Error("To supply job_id without job_action, use mode 'background' or 'daemon' and a pi- identifier with 12 lowercase hex digits");
   }
   const shellExe = validateShellExecutable(params?.shell);
+  if (mode === "screenshot") {
+    return captureWindowsDesktop(params, { target: { host, user, port }, controlBaseDir, makeRunId,
+      signal, hostDefaults, spawnProcess, createOutput, onUpdate, writeTempFile, unlinkTempFile });
+  }
   const remoteCwd = params?.cwd === undefined
     ? DEFAULT_WINDOWS_STAGE_DIR
     : validateNonEmptyLine(params.cwd, "cwd", { allowSpaces: true });

@@ -61,9 +61,10 @@ Send the whole script in one tool call. In JSON, `\n` encodes a line break and `
 | `mode` | Where the script runs | When to use it |
 | --- | --- | --- |
 | `headless` | In the SSH session. This is the default. | Checks and commands that finish within the request. |
-| `desktop` | In the active logged-in Windows session. | A screenshot or automation that needs the interactive desktop. The Windows account needs permission to launch the scheduled task in that session. |
+| `desktop` | In the active logged-in Windows session. | Automation that needs the interactive desktop. The Windows account needs permission to launch the scheduled task in that session. |
 | `background` | In a detached Windows process under the SSH account, launched through WMI. | Builds and other long jobs whose output you want to retrieve after SSH disconnects. |
 | `daemon` | In a detached Windows process with its native descendants tracked in a Windows job object. | Launchers that return while the process they started keeps running. The job stays running until its tracked children exit or you cancel it. |
+| `screenshot` | In the active logged-in Windows session. | Capture that desktop as a PNG. Pass the target with `mode: "screenshot"` and omit the script. |
 
 Pass exactly one of `script` or `script_file` when starting a command. Use `cwd` for its working directory on Windows. The default is `C:\Temp\pi`. Set `shell: "pwsh"` to run the script with PowerShell 7 if it is installed on the target.
 
@@ -106,7 +107,7 @@ await executeWindowsCopy({
 });
 ```
 
-Both functions accept a second options object with `signal` for cancellation, `cwd` for local paths, and `onUpdate` for progress. Share a `hostDefaults` map to reuse successful connection settings. Transient SSH authentication denials can retry twice within the original time budget. Both functions return `{ text, details }`. Errors can carry command or transport information in `error.resultDetails`. Default capture keeps the latest 50 KiB per stream. A custom `createOutput` can supply `append(stream, chunk)`, `snapshot()`, and `finish()` or `finishAsync()`.
+Both functions accept a second options object with `signal` for cancellation, `cwd` for local paths, and `onUpdate` for progress. Share a `hostDefaults` map to reuse successful connection settings. Transient SSH authentication denials can retry twice within the original time budget. Both functions return `{ text, details }`. Screenshot results also include `image` with `mimeType` and base64 `data`. Errors can carry command or transport information in `error.resultDetails`. Default capture keeps the latest 50 KiB per stream. A custom `createOutput` can supply `append(stream, chunk)`, `snapshot()`, and `finish()` or `finishAsync()`.
 
 ## Project layout and tests
 
