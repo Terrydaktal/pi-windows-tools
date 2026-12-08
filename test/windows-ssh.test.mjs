@@ -1,0 +1,183 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { executeWindowsCommand, executeWindowsCopy } from "pi-windows-tools";
+
+const host = "fixture.invalid";
+const success = { outcome: "exited", exitCode: 0 };
+
+async function fixture(t) {
+  const path = await mkdtemp(join(tmpdir(), "winssh-test-"));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return { controlBaseDir: path, cwd: path };
+}
+
+test("headless execution reports byte streams, progress, and exit details", async (t) => {
+  const options = await fixture(t);
+  const controller = new AbortController();
+  const updates = [];
+  const result = await executeWindowsCommand({ host, user: "example user", port: 2222, script: "Get-Date" }, {
+    ...options,
+    signal: controller.signal,
+    onUpdate: (update) => updates.push(update),
+    spawnProcess: async (command, args, options) => {
+      assert.equal(command, "ssh");
+      assert.ok(args.includes("example user"));
+      assert.ok(args.includes("2222"));
+      assert.match(args.at(-1), /-EncodedCommand /);
+      assert.equal(options.signal, controller.signal);
+      const bytes = Buffer.from("date 🍀\n");
+      options.onData(bytes.subarray(0, 7), "stdout");
+      options.onData(bytes.subarray(7), "stdout");
+      options.onData(Buffer.from("warning\n"), "stderr");
+      return success;
+    },
+  });
+  assert.equal(result.text, "[stdout]\ndate 🍀\n[stderr]\nwarning\n");
+  assert.deepEqual(result.details.shellExit, { code: 0, outcome: "exited" });
+  assert.equal(result.details.windowsSsh.transport.kind, "inline");
+  assert.equal(updates[0], undefined);
+  assert.deepEqual(updates[1], { text: "date ", details: {} });
+});
+
+test("default capture retains a bounded Unicode tail", async (t) => {
+  const result = await executeWindowsCommand({ host, script: "Get-Date" }, {
+    ...await fixture(t),
+    spawnProcess: async (_command, _args, { onData }) => {
+      onData(Buffer.from("older output\n"), "stdout");
+      onData(Buffer.from("🍀".repeat(20_000)), "stdout");
+      onData(Buffer.from("!\n"), "stdout");
+      return success;
+    },
+  });
+  assert.equal(result.text, "[... output truncated ...]\n" + "🍀".repeat(12_799) + "!\n");
+});
+
+test("idle timeout keeps injected capture details and runs cleanup with its own budget", async (t) => {
+  const options = await fixture(t);
+  const signal = new AbortController().signal;
+  const captureDetails = { fixtureCapture: true };
+  const appended = [];
+  let calls = 0;
+  let finishes = 0;
+  await assert.rejects(executeWindowsCommand({ host, script: "Get-Date", idle_timeout: 4 }, {
+    ...options,
+    signal,
+    createOutput: () => ({
+      append(stream, chunk) { appended.push([stream, chunk.toString()]); },
+      snapshot: () => ({ text: "fixture diagnostic", details: captureDetails }),
+      finish() {
+        finishes++;
+        return this.snapshot();
+      },
+    }),
+    spawnProcess: async (command, args, options) => {
+      calls++;
+      assert.equal(command, "ssh");
+      if (calls === 1) {
+        assert.equal(options.signal, signal);
+        assert.equal(options.idleTimeoutSeconds, 4);
+        options.onData(Buffer.from("message from stderr"), "stderr");
+        return { outcome: "idle_timeout", exitCode: null, exitSignal: "SIGTERM" };
+      }
+      assert.equal(options.signal, undefined);
+      assert.equal(options.timeoutSeconds, 10);
+      const cleanup = Buffer.from(args.at(-1).split(" ").at(-1), "base64").toString("utf16le");
+      assert.match(cleanup, /__PI_WIN_CLEANUP_JSON_START__/);
+      return success;
+    },
+  }), (error) => {
+    assert.match(error.message, /fixture diagnostic\n\nWindows command timed out after 4 seconds without output/);
+    assert.equal(error.resultDetails.fixtureCapture, true);
+    assert.deepEqual(error.resultDetails.shellExit, {
+      code: null, outcome: "timeout", signal: "SIGTERM", timeoutKind: "idle",
+    });
+    assert.ok(error.resultDetails.windowsSsh.transport.cleanupMs >= 0);
+    return true;
+  });
+  assert.deepEqual(appended, [["stderr", "message from stderr"]]);
+  assert.equal(finishes, 1);
+  assert.equal(calls, 2);
+});
+
+test("failed scp preserves the prior download and reports the omission of an SSH username", async (t) => {
+  const options = await fixture(t);
+  const localPath = join(options.cwd, "artifact.bin");
+  const oldData = Buffer.from([0, 255, 16]);
+  const newData = Buffer.from([255, 0, 128]);
+  await writeFile(localPath, oldData, { mode: 0o640 });
+  const copy = (transferResult) => executeWindowsCopy({
+    host, direction: "download", remote_path: "C:\\Temp\\artifact.bin", local_path: "artifact.bin",
+  }, {
+    ...options,
+    spawnProcess: async (command, args, { onData }) => {
+      assert.equal(command, "scp");
+      assert.equal(args.at(-2), `${host}:C:/Temp/artifact.bin`);
+      assert.notEqual(args.at(-1), localPath);
+      await writeFile(args.at(-1), newData);
+      assert.deepEqual(await readFile(localPath), oldData);
+      if (transferResult.exitCode) onData(Buffer.from("Permission denied"), "stderr");
+      return transferResult;
+    },
+  });
+  await assert.rejects(copy({ outcome: "exited", exitCode: 1 }), /scp used your local Linux username/);
+  await assert.rejects(copy({ outcome: "aborted", exitCode: null }), /File transfer aborted/);
+  assert.deepEqual(await readFile(localPath), oldData);
+  assert.equal((await copy(success)).details.bytes, 3);
+  assert.deepEqual(await readFile(localPath), newData);
+  assert.equal((await stat(localPath)).mode & 0o777, 0o640);
+  assert.ok(!(await readdir(options.cwd)).some((name) => name.startsWith(".pi-download-")));
+});
+
+test("background execution stages the wrapper and returns a job receipt", async (t) => {
+  const options = await fixture(t);
+  const jobId = "pi-0123456789ab";
+  const commands = [];
+  const result = await executeWindowsCommand({ host, mode: "background", script: "Get-Date" }, {
+    ...options,
+    makeRunId: () => jobId,
+    spawnProcess: async (command, args, { onData }) => {
+      commands.push(command);
+      if (command === "scp") {
+        assert.equal(args.at(-1), `${host}:C:/Temp/pi/wrap-${jobId}.ps1`);
+        const wrapper = await readFile(args.at(-2), "utf8");
+        assert.ok(wrapper.startsWith("\uFEFF"));
+        assert.ok(wrapper.includes(`bg-${jobId}.control.ps1`));
+      } else if (commands.length === 3) {
+        assert.match(args.at(-1), /-File /);
+        onData(Buffer.from('__PI_WINDOWS_JOB__{"status":"running","exit_code":null}\r\n'), "stdout");
+      }
+      return success;
+    },
+  });
+  assert.deepEqual(commands, ["ssh", "scp", "ssh"]);
+  assert.equal(result.details.windowsSsh.transport.kind, "staged");
+  assert.equal(result.details.job_id, jobId);
+  assert.deepEqual(JSON.parse(result.text), { job_id: jobId, status: "running", exit_code: null });
+});
+
+test("background output reports byte cursors at the last complete Unicode character", async (t) => {
+  const options = await fixture(t);
+  const result = await executeWindowsCommand({
+    host, job_id: "pi-0123456789ab", job_action: "output", max_bytes: 4,
+  }, {
+    ...options,
+    spawnProcess: async (command, args, { onData }) => {
+      assert.equal(command, "ssh");
+      assert.match(args.at(-1), /\.control\.ps1 output 0 0 4 0$/);
+      const stdout = Buffer.from("abc🍀");
+      onData(Buffer.from(JSON.stringify({
+        state: "running",
+        exit_code: null,
+        stdout: { length: stdout.length, data: stdout.subarray(0, 4).toString("base64") },
+        stderr: { length: 0, data: "" },
+      })), "stdout");
+      return success;
+    },
+  });
+  assert.equal(result.details.next_stdout_offset, 3);
+  assert.equal(result.details.has_more, true);
+  assert.match(result.text, /\[stdout\]\nabc$/);
+});

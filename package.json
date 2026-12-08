@@ -1,0 +1,16 @@
+{
+  "name": "pi-windows-tools",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PowerShell execution and file transfers over Windows OpenSSH",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./index.mjs",
+  "files": ["index.mjs"],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
