@@ -1,43 +1,119 @@
 # Pi Windows Tools
 
-Node.js functions for running PowerShell commands and transferring files through Windows OpenSSH. They use local `ssh` and `scp` with the user's SSH configuration and key authentication. The package requires Node.js 22 or later and has no npm dependencies.
+Run PowerShell and move files between a Linux Pi session and a Windows machine you manage. The Pi extension exposes two tools. This repository provides the Node.js library behind them and uses your existing OpenSSH configuration and key authentication.
 
-```text
-.
-├── index.mjs              # Command, job and transfer implementation
-├── package.json           # Package entry point and test command
-└── test
-    └── windows-ssh.test.mjs # Transport and Windows job regression tests
+| Pi tool | What it does | Use it for |
+| --- | --- | --- |
+| `run_windows_command` | Runs inline PowerShell or uploads and executes a local `.ps1` file. Returns command output and exit status. | Checking services, reading event logs, running a build, or starting a job you can return to later. |
+| `copy_windows_file` | Uploads or downloads files and directories using `scp`. Takes separate local and Windows paths. | Sending a script to Windows or retrieving a log, screenshot, or build artifact. |
+
+## Why use these tools instead of shelling out to SSH?
+
+`run_shell_command` runs a shell command on the Linux side. With `ssh` inside that command, the caller has to carry a PowerShell script through Linux shell quoting, SSH, and the Windows remote shell. It also has to decide how to capture output, recover from a timeout, or reconnect to a long-running job. The Windows tools handle those steps consistently and give Pi structured results.
+
+| Task | What the Windows tool handles |
+| --- | --- |
+| Run multiline PowerShell | Takes the script as an argument, handles the remote wrapper, and accepts usernames and paths containing spaces. |
+| Diagnose a failure | Captures stdout and stderr separately as UTF-8, preserves the command exit code, and distinguishes command failures from transport failures. On timeout or cancellation it attempts remote cleanup and reports available diagnostics. |
+| Come back to a long job | Starts the job independently of the SSH connection and returns a `job_id`. You can check its state, read only new output, wait, or cancel over a later connection. |
+| Retrieve a file safely | Transfers text or binary data directly. Downloads stage locally before publication, and a failed publication attempts to restore any entries already replaced. |
+
+Use `run_shell_command` for local Linux work or Unix remote hosts. Use raw SSH in a terminal to diagnose a connection with `ssh -v`, open an interactive shell, or use a feature such as port forwarding. The Windows tools add quoting, job control, and consistent reporting on top of the same OpenSSH transport and credentials.
+
+## Using the tools in Pi
+
+Use `/tools` to check that the Windows SSH extension is loaded. The examples use `win-dev` as an SSH config alias. You can also pass a hostname and provide `user` or `port` explicitly.
+
+**Run a multiline PowerShell script with `run_windows_command`**
+
+This script shows the size of a log file and prints its last five lines.
+
+```powershell
+$logPath = 'C:\Temp\build.log'
+Get-Item -LiteralPath $logPath | Select-Object Name, Length
+Get-Content -LiteralPath $logPath -Tail 5
 ```
 
-Install the local package with `npm install ~/Dev/pi-windows-tools`, or import `index.mjs` directly.
+Send the whole script in one tool call. In JSON, `\n` encodes a line break and `\\` encodes a Windows path separator.
+
+```json
+{
+  "host": "win-dev",
+  "script": "$logPath = 'C:\\Temp\\build.log'\nGet-Item -LiteralPath $logPath | Select-Object Name, Length\nGet-Content -LiteralPath $logPath -Tail 5"
+}
+```
+
+**Download that file with `copy_windows_file`**
+
+```json
+{
+  "host": "win-dev",
+  "direction": "download",
+  "remote_path": "C:/Temp/build.log",
+  "local_path": "./build.log"
+}
+```
+
+`local_path` is relative to the Pi session’s working directory or an absolute path on the Linux machine. `remote_path` is on Windows. Use `direction: "upload"` to send a file the other way and `recursive: true` for a directory.
+
+### Command modes
+
+| `mode` | Where the script runs | When to use it |
+| --- | --- | --- |
+| `headless` | In the SSH session. This is the default. | Checks and commands that finish within the request. |
+| `desktop` | In the active logged-in Windows session. | A screenshot or automation that needs the interactive desktop. The Windows account needs permission to launch the scheduled task in that session. |
+| `background` | In a detached Windows process under the SSH account, launched through WMI. | Builds and other long jobs whose output you want to retrieve after SSH disconnects. |
+
+Pass exactly one of `script` or `script_file` when starting a command. Use `cwd` for its working directory on Windows. The default is `C:\Temp\pi`. Set `shell: "pwsh"` to run the script with PowerShell 7 if it is installed on the target.
+
+For a long task, start with `mode: "background"` and keep the returned `job_id`. Call `run_windows_command` again with the same `host`, the job ID, and one of these `job_action` values. Job actions use the ID in place of a script.
+
+- `status` returns the current state and a final exit code when available. A new job can report `starting` while PowerShell initializes.
+- `output` returns a page of stdout and stderr. Pass the returned `next_stdout_offset` and `next_stderr_offset` as `stdout_offset` and `stderr_offset` on the next call.
+- `wait` waits up to `wait_timeout` seconds and returns the current state.
+- `cancel` stops the tracked process tree. If your script starts a long-running service, keep it in the foreground of the background script so it stays under the job ID.
+
+`timeout` limits the elapsed run time of a tool call. `idle_timeout` limits how long a foreground command may go without output. Both use seconds. Use a job ID and later polling when the work should outlive the call that started it.
+
+## Installation and library API
+
+The Linux client needs Node.js 22 or later and `ssh` and `scp` on `PATH`. The Windows target needs OpenSSH Server, PowerShell, and an account with permission to use `C:\Temp\pi` for staging and to access the files and commands you use. Configure key authentication and verify the host key before using the tools. The library uses noninteractive SSH connections.
+
+The Windows tool adapter in Pi Desktop and Opsec supplies tool registration and passes output to Pi’s renderer. If you use a source build of either client, it looks for `~/Dev/pi-windows-tools` or an absolute `PI_WINDOWS_SSH_TOOLS_ROOT` override. To use the library directly, clone it and run `npm install` from your Node project.
+
+```bash
+git clone https://github.com/Terrydaktal/pi-windows-tools.git ~/Dev/pi-windows-tools
+npm install ~/Dev/pi-windows-tools
+```
 
 ```js
 import { executeWindowsCommand, executeWindowsCopy } from "pi-windows-tools";
 
-const target = { host: "windows-example", user: "example user" };
-const options = { hostDefaults: new Map(), signal: AbortSignal.timeout(60_000) };
-
-const result = await executeWindowsCommand({
-  ...target,
+const { text, details } = await executeWindowsCommand({
+  host: "win-dev",
   script: "Get-Date",
-}, options);
-console.log(result.text);
+});
+console.log(text, details);
 
 await executeWindowsCopy({
-  ...target,
+  host: "win-dev",
   direction: "download",
-  remote_path: "C:/Temp/example.txt",
-  local_path: "./example.txt",
-}, options);
+  remote_path: "C:/Temp/build.log",
+  local_path: "./build.log",
+});
 ```
 
-Commands take exactly one of `script` and `script_file`. Set `mode` to `headless` (default), `desktop` for the active interactive session, or `background` for a detached job. Use the returned `job_id` with `job_action` set to `status`, `output`, `wait` or `cancel`. Output pages provide separate byte cursors for stdout and stderr. Set `shell` to `pwsh` to use PowerShell 7. The default remote working directory and staging directory are `C:\Temp\pi`.
+Both functions accept a second options object with `signal` for cancellation, `cwd` for local paths, and `onUpdate` for progress. Share a `hostDefaults` map to reuse successful connection settings. Both return `{ text, details }`. Errors can carry command or transport information in `error.resultDetails`. Default capture keeps the latest 50 KiB per stream. A custom `createOutput` can supply `append(stream, chunk)`, `snapshot()`, and `finish()` or `finishAsync()`.
 
-Background jobs run under the SSH account through the local Windows WMI service, so they can continue after SSH disconnects. A launch can report `starting` while PowerShell initializes. To keep a daemon under the job ID, run it in the foreground of the background script so `cancel` can stop the process tree. SSH and SCP use a fresh connection for each subprocess to release the handles held by Windows OpenSSH when the connection closes.
+## Project layout and tests
 
-Transfers accept `upload` or `download`, with `recursive` for directories. A nonrecursive download stages the received file locally before replacing the destination. Both functions accept `timeout`, and commands accept `idle_timeout`. Values are in seconds. Options can pass an `AbortSignal`, a local `cwd` and a shared `hostDefaults` map that remembers successful connection settings.
+```text
+.
+├── index.mjs                 # SSH/SCP transport, PowerShell wrappers, and job control
+├── package.json              # Package exports, Node requirement, and test command
+├── LICENSE                   # License notice
+└── test/
+    └── windows-ssh.test.mjs  # Fake transport fixtures and a live reconnect regression
+```
 
-Both functions resolve to `{ text, details }`. Command execution failures include transport or exit information in `error.resultDetails` when available. The default capture retains the latest 50 KiB per stream and labels stderr. For custom capture, pass `createOutput` to supply an object with `append(stream, chunk)`, `snapshot()`, and `finish()`. Snapshots and the final capture return `{ text, details }`. Command `onUpdate` receives an initial `undefined` event and subsequent snapshots.
-
-Run `npm test` to exercise the package with fake transports and local temporary files. Set `PI_WINDOWS_TEST_HOST` and, if needed, `PI_WINDOWS_TEST_USER` to run the background job regression against a Windows OpenSSH target with a verified host key.
+Run `npm test` for the offline suite. To test background job reconnection against a Windows OpenSSH test host, set `PI_WINDOWS_TEST_HOST` and optionally `PI_WINDOWS_TEST_USER`.
