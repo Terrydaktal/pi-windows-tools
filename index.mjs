@@ -33,15 +33,15 @@ const windowsSessions = new Map();
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
 
 export const WINDOWS_LONG_SLEEP_ERROR =
-  "Refusing blind foreground sleep >= 30s in run_windows_command. " +
+  "Refusing blind foreground sleep >= 30s in run_remote_windows_command. " +
   "Use a short polling loop instead (e.g., check status every 2-3s up to ~20s and break as soon as ready) so the tool returns immediately when work completes.";
 
 export const WINDOWS_BULK_KILL_SHELL_ERROR =
-  "Refusing bulk kill of cmd.exe/sshd in run_windows_command — your Windows OpenSSH session runs under sshd -> cmd.exe -> powershell.exe, " +
+  "Refusing bulk kill of cmd.exe/sshd in run_remote_windows_command — your Windows OpenSSH session runs under sshd -> cmd.exe -> powershell.exe, " +
   "so bulk-killing cmd drops SSH (exit 255). Target specific child PIDs instead.";
 
 export const WINDOWS_CMD_SUBSHELL_ERROR =
-  "Avoid 'cmd /c' inside run_windows_command. Invoke executables and .cmd/.bat scripts with PowerShell's call operator, " +
+  "Avoid 'cmd /c' inside run_remote_windows_command. Invoke executables and .cmd/.bat scripts with PowerShell's call operator, " +
   "for example & 'C:\\path\\tool.exe' arg1 arg2. Use 'first; second' for cmd's '&', or 'first; if ($?) { second }' for '&&'.";
 
 const PS_SLEEP_SECONDS = /\b(?:Start-Sleep|sleep)\s+(?:-(?:Seconds|s)\s+)?(\d+(?:\.\d+)?)\b/gi;
@@ -715,7 +715,7 @@ export function buildBackgroundWrapper({
     `  Write-Output ("Stderr log: ${errPath}")`,
     `  Write-Output ("Exit code file: ${rcPath}")`,
     `  Write-Output ("Script: ${runnerPath}")`,
-    `  Write-Output 'Use run_windows_command with job_id=${runId} and job_action=status, output, wait, or cancel.'`,
+    `  Write-Output 'Use run_remote_windows_command with job_id=${runId} and job_action=status, output, wait, or cancel.'`,
     "} finally {",
     ...(selfDeleteLine ? [selfDeleteLine] : []),
     "}",

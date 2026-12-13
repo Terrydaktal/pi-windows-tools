@@ -4,7 +4,7 @@ Run PowerShell and move files between a Linux Pi session and a Windows machine y
 
 | Pi tool | What it does | Use it for |
 | --- | --- | --- |
-| `run_windows_command` | Runs inline PowerShell or uploads and executes a local `.ps1` file. Returns command output and exit status. | Checking services, reading event logs, running a build, or starting a job you can return to later. |
+| `run_remote_windows_command` | Runs inline PowerShell or uploads and executes a local `.ps1` file. Returns command output and exit status. | Checking services, reading event logs, running a build, or starting a job you can return to later. |
 | `copy_windows_file` | Uploads or downloads files and directories using `scp`. Takes separate local and Windows paths. | Sending a script to Windows or retrieving a log, screenshot, or build artifact. |
 
 ## Why use these tools instead of shelling out to SSH?
@@ -24,7 +24,7 @@ Use `run_shell_command` for local Linux work or Unix remote hosts. Use raw SSH i
 
 Use `/tools` to check that the Windows SSH extension is loaded. The examples use `win-dev` as an SSH config alias. You can also pass a hostname and provide `user` or `port` explicitly.
 
-**Run a multiline PowerShell script with `run_windows_command`**
+**Run a multiline PowerShell script with `run_remote_windows_command`**
 
 This script shows the size of a log file and prints its last five lines.
 
@@ -68,7 +68,7 @@ Send the whole script in one tool call. In JSON, `\n` encodes a line break and `
 
 Pass exactly one of `script` or `script_file` when starting a command. Use `cwd` for its working directory on Windows. The default is `C:\Temp\pi`. Set `shell: "pwsh"` to run the script with PowerShell 7 if it is installed on the target.
 
-Start a long task with `mode: "background"` or a daemon with `mode: "daemon"`. Both return a `job_id`. Daemon mode starts on demand. Configure a Windows startup task separately if you need the process to relaunch after a reboot. Call `run_windows_command` with the same `host` and one of these `job_action` values.
+Start a long task with `mode: "background"` or a daemon with `mode: "daemon"`. Both return a `job_id`. Daemon mode starts on demand. Configure a Windows startup task separately if you need the process to relaunch after a reboot. Call `run_remote_windows_command` with the same `host` and one of these `job_action` values.
 
 - `status` returns the current state and a final exit code when available. A new job can report `starting` while PowerShell initializes.
 - `output` returns a page of stdout and stderr. Pass the returned `next_stdout_offset` and `next_stderr_offset` as `stdout_offset` and `stderr_offset` on the next call.

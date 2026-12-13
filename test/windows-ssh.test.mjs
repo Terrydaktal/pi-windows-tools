@@ -300,6 +300,7 @@ test("background execution stages the wrapper and returns a job receipt", async 
         const wrapper = await readFile(args.at(-2), "utf8");
         assert.ok(wrapper.startsWith("\uFEFF"));
         assert.ok(wrapper.includes(`bg-${jobId}.control.ps1`));
+        assert.ok(wrapper.includes(`Use run_remote_windows_command with job_id=${jobId}`));
       } else if (commands.length === 3) {
         assert.match(args.at(-1), /-File /);
         onData(Buffer.from('__PI_WINDOWS_JOB__{"status":"running","exit_code":null}\r\n'), "stdout");
