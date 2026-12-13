@@ -229,6 +229,56 @@ export function buildScpArgs({ host, user, port, controlPath, direction, localPa
   return args;
 }
 
+function withPowerShellExitStatus(script) {
+  // The separator preserves syntax errors in unfinished statements. The single
+  // appended if leaves the user's last statement at index -2 in the script AST.
+  if (script.endsWith("`")) return script;
+  // Omit variable resolution from scripts that cannot use it to keep inline payloads short.
+  const mayUseVariable = script.includes("$");
+  const commandTarget = [
+    "(&{param($last)",
+    "if($last -is [Management.Automation.Language.PipelineAst]){",
+    "  $cmd=$last.PipelineElements[-1]",
+    "  if($cmd.GetType().Name -eq 'CommandAst'){",
+    ...(mayUseVariable ? [
+      "    $token=$cmd.CommandElements[0]",
+      "    if($token.GetType().Name -eq 'VariableExpressionAst'){return $token.VariablePath}",
+    ] : []),
+    "    $cmd.GetCommandName()",
+    "  }",
+    "}",
+    "} ($MyInvocation.MyCommand.ScriptBlock.Ast.EndBlock.Statements[-2]))",
+  ].join("\n");
+  // Resolve a variable in the user's scope, where the command was invoked.
+  const commandName = mayUseVariable
+    ? `$(switch ${commandTarget}{{$_ -is [Management.Automation.VariablePath]}{$ExecutionContext.SessionState.PSVariable.GetValue($_.UserPath)} default{$_}})`
+    : commandTarget;
+  return script + [
+    "\n;",
+    "if($?){exit 0}else{exit (&{",
+    "param($code,$name)",
+    // Windows PowerShell can mark redirected native stderr as failure at exit 0.
+    "if(!$code -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*'){return 0}",
+    // A PowerShell failure can leave an earlier native exit code in LASTEXITCODE.
+    // Keep that code only when the final command resolves to an application.
+    `if($code${mayUseVariable ? " -and $name -is [string]" : ""} -and $name){`,
+    "  $info=$ExecutionContext.InvokeCommand.GetCommand($name,'All')",
+    "  if($info -is [Management.Automation.AliasInfo]){$info=$info.ResolvedCommand}",
+    "  if($info -is [Management.Automation.ApplicationInfo]){return $code}",
+    "}",
+    "1",
+    `} $LASTEXITCODE ${commandName})}`,
+  ].join("\n");
+}
+
+function exitReceiptPrefix(runId) {
+  return `\x1ePI_EXIT_${runId}=`;
+}
+
+function writeExitReceipt(runId, code) {
+  return `[Console]::Error.Write((${psSingleQuote(exitReceiptPrefix(runId))}+${code}+[char]31));exit 0`;
+}
+
 export function buildHeadlessWrapper({
   runId,
   script,
@@ -248,23 +298,25 @@ export function buildHeadlessWrapper({
     "$null=New-Item -ItemType Directory -Force -Path $s",
     "Set-Content -LiteralPath $p -Value ([string]$PID) -Encoding Ascii -NoNewline",
     "if(-not(Test-Path -LiteralPath $c -PathType Container)){[Console]::Error.WriteLine(\"Remote working directory does not exist: $c\");Remove-Item -LiteralPath $p -Force -EA 0;exit 2}",
-    "Set-Location -LiteralPath $c;$ec=0;$global:LASTEXITCODE=0",
+    "Set-Location -LiteralPath $c;$ec=1;$f=$null;$global:LASTEXITCODE=0",
     "try{",
-    `  & ([ScriptBlock]::Create(${psSingleQuote(script)}))`,
-    "  $ok=$?",
-    "  if($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0){$ec=[int]$global:LASTEXITCODE}elseif(-not $ok){$ec=1}",
+    `  $d=${WINDOWS_PRIVATE_DIR};$null=[IO.Directory]::CreateDirectory($d);$f=Join-Path $d ${psSingleQuote(`run-${runId}.ps1`)}`,
+    `  [IO.File]::WriteAllText($f,${psSingleQuote(withPowerShellExitStatus(script))},[Text.UTF8Encoding]::new($true))`,
+    "  & $f",
+    "  $ec=[int]$global:LASTEXITCODE",
     "}catch{",
     "  [Console]::Error.WriteLine(($_|Out-String).TrimEnd())",
     "  if($_.ScriptStackTrace){[Console]::Error.WriteLine($_.ScriptStackTrace)}",
     "  $ec=1",
     "}finally{",
+    "  if($f){Remove-Item -LiteralPath $f -Force -EA 0}",
     "  $__j=@(Get-Job -EA 0);if($__j.Count -gt 0){$__j|Stop-Job -EA 0;$__j|Remove-Job -Force -EA 0}",
     "  $kids=@(Get-CimInstance Win32_Process -Filter \"ParentProcessId=$PID\" -EA 0)",
     "  if($kids.Count -gt 0){$kn=($kids|ForEach-Object{\"$($_.Name)($($_.ProcessId))\"})-join ', ';[Console]::Error.WriteLine(\"[pi-note] $($kids.Count) spawned child process(es) still running after script exit: $kn\")}",
     "  Remove-Item -LiteralPath $p -Force -EA 0",
     ...(selfDeleteLine ? [selfDeleteLine] : []),
     "}",
-    "exit $ec",
+    writeExitReceipt(runId, "$ec"),
   ].join("\n");
 }
 
@@ -288,7 +340,7 @@ export function buildDesktopWrapper({
   // A script file gives an explicit PowerShell 'exit N' its own scope.
   // Exiting an inline ScriptBlock would skip the assignment of the exit code.
   const userScriptPath = runnerPath + ".user.ps1";
-  const userScriptB64 = Buffer.from("\uFEFF" + script, "utf8").toString("base64");
+  const userScriptB64 = Buffer.from("\uFEFF" + withPowerShellExitStatus(script), "utf8").toString("base64");
   const innerLines = [
     "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'Continue'",
@@ -401,7 +453,7 @@ export function buildDesktopWrapper({
     "  }",
     ...(selfDeleteLine ? [selfDeleteLine] : []),
     "}",
-    "exit $__piExit",
+    writeExitReceipt(runId, "$__piExit"),
   ].join("\n");
 }
 
@@ -597,7 +649,7 @@ export function buildBackgroundWrapper({
   // A script file gives an explicit PowerShell 'exit N' its own scope.
   // Exiting an inline ScriptBlock would skip the assignment of the exit code.
   const userScriptPath = runnerPath + ".user.ps1";
-  const userScriptB64 = Buffer.from("\uFEFF" + script, "utf8").toString("base64");
+  const userScriptB64 = Buffer.from("\uFEFF" + withPowerShellExitStatus(script), "utf8").toString("base64");
   const innerLines = [
     "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'Continue'",
@@ -762,6 +814,7 @@ export function buildCleanupScript({ runId, stageDir = DEFAULT_WINDOWS_STAGE_DIR
     "}",
     `Stop-ScheduledTask -TaskName ${psSingleQuote(taskName)} -EA 0;Unregister-ScheduledTask -TaskName ${psSingleQuote(taskName)} -Confirm:$false -EA 0`,
     `foreach($f in @(${tempFiles.map(psSingleQuote).join(",")})){Remove-Item -LiteralPath $f -Force -EA 0}`,
+    `Remove-Item -LiteralPath (Join-Path ${WINDOWS_PRIVATE_DIR} ${psSingleQuote(`run-${runId}.ps1`)}) -Force -EA 0`,
     `Write-Output ${psSingleQuote(CLEANUP_MARKER_START)};Write-Output ($rep|ConvertTo-Json -Depth 4 -Compress);Write-Output ${psSingleQuote(CLEANUP_MARKER_END)}`,
   ].join("\n");
 }
@@ -1177,6 +1230,44 @@ function sshFailureHint(user) {
     : "SSH transport failed (exit code 255 — check host reachability, key auth, or username)";
 }
 
+function readExitReceipt(runId, onStderr) {
+  const prefix = exitReceiptPrefix(runId);
+  let pending = "";
+  let code;
+  const emit = (text) => {
+    if (text.length) onStderr(Buffer.from(text, "latin1"));
+  };
+  return {
+    get code() { return code; },
+    push(chunk) {
+      const text = pending + Buffer.from(chunk).toString("latin1");
+      pending = "";
+      const start = text.lastIndexOf(prefix);
+      const end = start === -1 ? -1 : text.indexOf("\x1f", start + prefix.length);
+      if (end !== -1) {
+        const value = text.slice(start + prefix.length, end);
+        if (/^-?\d{1,10}$/.test(value)) {
+          code = Number(value);
+          emit(text.slice(0, start) + text.slice(end + 1));
+          return;
+        }
+      }
+      // Hold only a possible split receipt, preserving all other bytes unchanged.
+      const candidate = text.lastIndexOf("\x1e");
+      if (candidate !== -1) {
+        const tail = text.slice(candidate);
+        if (prefix.startsWith(tail) || (tail.startsWith(prefix) && /^-?\d{0,10}$/.test(tail.slice(prefix.length)))) {
+          pending = tail;
+          emit(text.slice(0, candidate));
+          return;
+        }
+      }
+      emit(text);
+    },
+    finish() { emit(pending); },
+  };
+}
+
 async function fileInfo(path, readStat = stat) {
   try { return await readStat(path); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -1466,7 +1557,7 @@ async function windowsJobAction(params, { host, user, port, hostDefaults, signal
   const content = [JSON.stringify(details)];
   if (out.text) content.push("[stdout]\n" + out.text);
   if (err.text) content.push("[stderr]\n" + err.text);
-  return { text: content.join("\n"), details: { ...details, windowsSsh: { host, user, port, shell } } };
+  return { text: content.join("\n"), details: { ...details, windowsSsh: { host, user, port, shell, sshExit: shellExitDetails(reply) } } };
 }
 
 async function windowsJobIndex(params, target, options) {
@@ -1623,7 +1714,6 @@ function windowsSessionWorker() {
     "      $__stdout = $__ps.Invoke() | Out-String -Width 4096",
     "      $__stderr = $__ps.Streams.Error | Out-String -Width 4096",
     "      $__code = [int]$__runspace.SessionStateProxy.GetVariable('LASTEXITCODE')",
-    "      if ($__code -eq 0 -and $__ps.Streams.Error.Count) { $__code = 1 }",
     "    } catch { $__stderr += ($_ | Out-String); $__code = 1 }",
     "    finally { Remove-Item -LiteralPath $__script -Force -ErrorAction SilentlyContinue }",
     "    if ($__stdout.Length -gt 51200) { $__stdout = $__stdout.Substring($__stdout.Length - 51200) }",
@@ -1697,7 +1787,7 @@ async function executeInWindowsSession({ target, shell, script, remoteCwd, setti
     const base = `${DEFAULT_WINDOWS_STAGE_DIR}\\bg-${session.id}`;
     const requestName = `bg-${session.id}.session-${runId}`;
     requestPathExpression = `Join-Path ${WINDOWS_PRIVATE_DIR} ${psSingleQuote(requestName)}`;
-    const request = JSON.stringify({ script, cwd: remoteCwd });
+    const request = JSON.stringify({ script: withPowerShellExitStatus(script), cwd: remoteCwd });
     const waiter = [
       "$ErrorActionPreference = 'Stop'",
       `$base = ${psSingleQuote(base)}`,
@@ -1714,8 +1804,9 @@ async function executeInWindowsSession({ target, shell, script, remoteCwd, setti
       "}",
       '[Console]::Out.Write([IO.File]::ReadAllText("$request.out"))',
       '[Console]::Error.Write([IO.File]::ReadAllText("$request.err"))',
-      '$global:LASTEXITCODE = [int][IO.File]::ReadAllText("$request.rc")',
+      '$code = [int][IO.File]::ReadAllText("$request.rc")',
       'Remove-Item -LiteralPath "$request.out", "$request.err", "$request.rc" -Force -ErrorAction SilentlyContinue',
+      'exit $code',
     ].join("\n");
     try {
       const result = await run({ script: waiter, timeout: remaining(), idle_timeout: settings.idleTimeoutSeconds },
@@ -1726,7 +1817,8 @@ async function executeInWindowsSession({ target, shell, script, remoteCwd, setti
       result.details.windowsSsh.shell = session.shell;
       return result;
     } catch (error) {
-      if (error.resultDetails?.shellExit?.outcome === "exited" && error.resultDetails.shellExit.code !== 255 &&
+      if (error.resultDetails?.shellExit?.outcome === "exited" && error.resultDetails.windowsSsh?.sshExit?.code === 0 &&
+          Number.isInteger(error.resultDetails.shellExit.code) &&
           !error.message.includes("The Windows runspace stopped.")) {
         error.resultDetails.windowsSsh.session_id = session.id;
         error.resultDetails.windowsSsh.reusedSession = reused;
@@ -1860,7 +1952,7 @@ export async function executeWindowsCommand(params, {
     return executeInWindowsSession({ target: { host, user, port }, shell: params.shell, script: scriptContent,
       remoteCwd: params.cwd === undefined ? undefined : remoteCwd, sessionStore, runId, reusedUser,
       settings: { signal, timeoutSeconds: remainingTime(), idleTimeoutSeconds }, hostDefaults, createOutput,
-      onUpdate, spawnProcess, controlBaseDir });
+      onUpdate, spawnProcess, controlBaseDir, resolveShell });
   }
 
   // Inline via -EncodedCommand for short headless scripts; stage the full wrapper .ps1
@@ -2011,6 +2103,7 @@ export async function executeWindowsCommand(params, {
     if (remaining <= 0) publish();
     else timer = setTimeout(publish, remaining);
   };
+  const scriptResult = detached ? null : readExitReceipt(runId, (chunk) => receive(chunk, "stderr"));
 
   let result;
   let snapshot;
@@ -2021,12 +2114,16 @@ export async function executeWindowsCommand(params, {
       signal,
       timeoutSeconds: remainingTime(),
       idleTimeoutSeconds,
-      onData: receive,
+      onData: (chunk, stream) => {
+        if (stream === "stderr" && scriptResult) scriptResult.push(chunk);
+        else receive(chunk, stream);
+      },
     }));
   } catch (error) {
     await discardStagedWrapper();
     throw error;
   } finally {
+    scriptResult?.finish();
     if (timer) clearTimeout(timer);
     if (output) snapshot = await (output.finishAsync?.() ?? output.finish());
   }
@@ -2056,10 +2153,13 @@ export async function executeWindowsCommand(params, {
     }
   }
 
-  const shellExit = shellExitDetails(result);
+  windowsSsh.sshExit = shellExitDetails(result);
+  const shellExit = scriptResult
+    ? { ...windowsSsh.sshExit, code: scriptResult.code ?? null }
+    : windowsSsh.sshExit;
   const details = { ...snapshot.details, shellExit, windowsSsh };
 
-  if (outcome === "exited" && code === 0) {
+  if (outcome === "exited" && code === 0 && (detached || scriptResult.code === 0)) {
     rememberTargetConnection(hostDefaults, { host, user, port });
     if (detached) {
       details.job_id = runId;
@@ -2095,7 +2195,9 @@ export async function executeWindowsCommand(params, {
     status = sshFailureHint(user);
   } else {
     rememberTargetConnection(hostDefaults, { host, user, port });
-    status = `Windows command exited with code ${code}`;
+    if (code !== 0) status = `Windows execution wrapper exited with code ${code}`;
+    else if (scriptResult.code === undefined) status = "Windows execution wrapper returned without a script exit status";
+    else status = `Windows command exited with code ${scriptResult.code}`;
   }
 
   let receiptText;

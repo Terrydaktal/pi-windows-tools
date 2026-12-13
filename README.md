@@ -79,6 +79,8 @@ Start a long task with `mode: "background"` or a daemon with `mode: "daemon"`. B
 
 `timeout` limits the elapsed run time of a tool call. `idle_timeout` limits how long a foreground command may go without output. Both use seconds. Use a job ID and later polling when the work should outlive the call that started it.
 
+When a script reaches its end, a successful last statement exits with 0. A final native command invoked by name, literal path, or a variable holding its name preserves its exit code. Other failures exit with 1. Explicit PowerShell `exit N` preserves `N`, including 255. A native command can write progress to stderr and still succeed. Foreground results report the script status in `details.shellExit` and the SSH status in `details.windowsSsh.sshExit`. Detached jobs report the script code as `exit_code` when polled.
+
 Pass `session: true` on sequential headless calls to keep the PowerShell working directory, variables and functions for the same target and shell. Session output arrives when the script finishes. The runspace closes after two idle minutes or when you call `session_action: "close"` with `session: true` and no script.
 
 ## Installation and library API
@@ -122,4 +124,4 @@ Both functions accept a second options object with `signal` for cancellation, `c
     └── windows-ssh.test.mjs  # Fake transport fixtures and opt-in Windows integration tests
 ```
 
-Run `npm test` for the offline suite. Set `PI_WINDOWS_TEST_HOST` and optionally `PI_WINDOWS_TEST_USER` to test against a Windows OpenSSH host.
+Run `npm test` for the offline suite. Set `PI_WINDOWS_TEST_HOST` and optionally `PI_WINDOWS_TEST_USER` to test against a Windows OpenSSH host. Set `PI_WINDOWS_TEST_EXIT_MATRIX=1` to run the exit and syntax cases across all execution paths with Windows PowerShell 5.1 and PowerShell 7. The matrix needs an active desktop session. For a portable PowerShell 7 fixture, set `PI_WINDOWS_TEST_PWSH_HOME` to the directory on the target containing `PowerShell\7\pwsh.exe`.

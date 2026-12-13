@@ -9,6 +9,16 @@ import { defaultSpawnProcess, encodePowerShellCommand, executeWindowsCommand, ex
 const host = "fixture.invalid";
 const success = { outcome: "exited", exitCode: 0 };
 
+function sendExitReceipt(args, onData, code = 0) {
+  const command = args.at(-1);
+  const encoded = / -EncodedCommand (\S+)$/.exec(command)?.[1];
+  const runId = encoded
+    ? /\x1ePI_EXIT_([^=]+)=/.exec(Buffer.from(encoded, "base64").toString("utf16le"))?.[1]
+    : /\\wrap-([a-z0-9-]+)\.ps1\b/.exec(command)?.[1];
+  assert.ok(runId);
+  onData(Buffer.from(`\x1ePI_EXIT_${runId}=${code}\x1f`), "stderr");
+}
+
 async function fixture(t) {
   const path = await mkdtemp(join(tmpdir(), "winssh-test-"));
   t.after(() => rm(path, { recursive: true, force: true }));
@@ -36,6 +46,7 @@ test("headless execution reports byte streams, progress, and exit details", asyn
       options.onData(bytes.subarray(0, 7), "stdout");
       options.onData(bytes.subarray(7), "stdout");
       options.onData(Buffer.from("warning\n"), "stderr");
+      sendExitReceipt(args, options.onData);
       return success;
     },
   });
@@ -44,6 +55,35 @@ test("headless execution reports byte streams, progress, and exit details", asyn
   assert.equal(result.details.windowsSsh.transport.kind, "inline");
   assert.equal(updates[0], undefined);
   assert.deepEqual(updates[1], { text: "date ", details: {} });
+});
+
+test("a split script exit receipt distinguishes exit 255 from an SSH failure", async (t) => {
+  const options = await fixture(t);
+  const runId = "pi-0123456789ab";
+  await assert.rejects(executeWindowsCommand({ host, script: "exit 255" }, {
+    ...options,
+    makeRunId: () => runId,
+    spawnProcess: async (_command, _args, { onData }) => {
+      for (const piece of ["progress\n\x1ePI_", `EXIT_${runId}=25`, "5\x1f"]) {
+        onData(Buffer.from(piece), "stderr");
+      }
+      return success;
+    },
+  }), (error) => {
+    assert.match(error.message, /progress[\s\S]*Windows command exited with code 255/);
+    assert.doesNotMatch(error.message, /PI_EXIT_|SSH transport failed/);
+    assert.equal(error.resultDetails.shellExit.code, 255);
+    assert.deepEqual(error.resultDetails.windowsSsh.sshExit, { code: 0, outcome: "exited" });
+    return true;
+  });
+  await assert.rejects(executeWindowsCommand({ host, script: "exit 255" }, {
+    ...options, spawnProcess: async () => ({ outcome: "exited", exitCode: 255 }),
+  }), (error) => {
+    assert.match(error.message, /SSH transport failed/);
+    assert.equal(error.resultDetails.shellExit.code, null);
+    assert.equal(error.resultDetails.windowsSsh.sshExit.code, 255);
+    return true;
+  });
 });
 
 function inheritedPipeArgs(count) {
@@ -101,6 +141,7 @@ test("auto discovers a quoted PowerShell path through the system bootstrap and r
       return success;
     }
     assert.ok(remote.startsWith(`"${exe}" -NoProfile`));
+    sendExitReceipt(args, onData);
     return success;
   };
   const context = { ...options, resolveShell: undefined, spawnProcess, hostDefaults: new Map() };
@@ -114,10 +155,11 @@ test("auto discovers a quoted PowerShell path through the system bootstrap and r
 test("default capture retains a bounded Unicode tail", async (t) => {
   const result = await executeWindowsCommand({ host, script: "Get-Date" }, {
     ...await fixture(t),
-    spawnProcess: async (_command, _args, { onData }) => {
+    spawnProcess: async (_command, args, { onData }) => {
       onData(Buffer.from("older output\n"), "stdout");
       onData(Buffer.from("🍀".repeat(20_000)), "stdout");
       onData(Buffer.from("!\n"), "stdout");
+      sendExitReceipt(args, onData);
       return success;
     },
   });
@@ -137,6 +179,7 @@ test("SSH retries the client login denial and never retries the same text from a
         return { outcome: "exited", exitCode: 255 };
       }
       onData(Buffer.from("recovered\n"), "stdout");
+      sendExitReceipt(args, onData);
       return success;
     },
   });
@@ -165,7 +208,10 @@ test("desktop capture returns a PNG after the interactive task and cleans up its
     makeRunId: () => "pi-0123456789ab",
     spawnProcess: async (command, args, { onData }) => {
       calls.push(command);
-      if (calls.length === 3) onData(Buffer.from(`__PI_WIN_SCREENSHOT__${remotePath}\r\n`), "stdout");
+      if (calls.length === 3) {
+        onData(Buffer.from(`__PI_WIN_SCREENSHOT__${remotePath}\r\n`), "stdout");
+        sendExitReceipt(args, onData);
+      }
       if (command === "scp" && args.at(-2).includes("capture-")) {
         assert.ok(args.at(-2).includes(remotePath.replaceAll("\\", "/")));
         await writeFile(args.at(-1), Buffer.from(png, "base64"));
@@ -173,6 +219,7 @@ test("desktop capture returns a PNG after the interactive task and cleans up its
       if (calls.length === 5) {
         const cleanup = Buffer.from(args.at(-1).split(" ").at(-1), "base64").toString("utf16le");
         assert.ok(cleanup.includes(`Remove-Item -LiteralPath ${psSingleQuote(remotePath)}`));
+        sendExitReceipt(args, onData);
       }
       return success;
     },
@@ -572,4 +619,129 @@ test("an opt-in Windows session retains the PowerShell function, environment and
   const fresh = await executeWindowsCommand({ host: liveHost,
     script: `Write-Output ([bool]$env:PI_TEST_STATE); Write-Output ([bool](Get-Process -Id ${Number(first.text.trim())} -EA SilentlyContinue))` }, options);
   assert.deepEqual(fresh.text.trim().split(/\r?\n/), ["False", "False"]);
+});
+
+function powershellStatusCases(nativePath) {
+  const native = (code) => `& ${psSingleQuote(nativePath)} ${code}`;
+  const missing = `Get-Item ${psSingleQuote(nativePath + ".missing")}`;
+  return [
+    ["pipe redirected native stderr", `${native(0)} 2>&1 | Select-Object -Last 3`, 0, /pi-native-progress/],
+    ["merge native stderr", `${native(0)} 2>&1`, 0, /pi-native-progress/],
+    ["discard native stderr", `${native(0)} 2>$null`, 0],
+    ["assign merged native stderr", `$output = ${native(0)} 2>&1`, 0],
+    ["native stderr with success", native(0), 0, /pi-native-progress/],
+    ["native success after a cmdlet error", `${missing}; ${native(0)} 2>&1`, 0],
+    ["pipe failed native output", `${native(7)} 2>&1 | Select-Object -Last 3`, 1, /pi-native-progress/],
+    ["failed native command with stderr", native(7), 7, /pi-native-progress/],
+    ["failed native command with suppressed stderr", `${native(3)} 2>$null`, 3],
+    ["failed native command after stdout", `Write-Output lead; ${native(3)}`, 3, /(?=[\s\S]*\blead\b)[\s\S]*pi-native-progress/],
+    ["failed native command invoked through a variable", `$cmd = ${psSingleQuote(nativePath)}; & $cmd 3`, 3, /pi-native-progress/],
+    ["failed cmdlet", missing, 1],
+    ["failed cmdlet after native success", `${native(0)} 2>&1; ${missing}`, 1],
+    ["Write-Error", "Write-Error 'fixture failure'", 1, /fixture failure/],
+    ["Write-Error after a failed native command", `${native(3)}; Write-Error 'final error'`, 1, /final error/],
+    ["throw", "throw 'fixture failure'", 1, /fixture failure/],
+    ["success after a failed native command", `${native(7)}; Write-Output done`, 0, /done/],
+    ["success followed by a comment", "Write-Output done # comment", 0, /done/],
+    ["UTF-8 and process execution policy", "Write-Output 'héllo €'; Get-ExecutionPolicy -Scope Process", 0, /héllo €[\s\S]*Bypass/],
+    ["explicit exit", "exit 5", 5],
+    ["explicit exit 255", "Write-Output before-exit; exit 255", 255, /before-exit/],
+    ...[
+      ["trailing backtick", "Write-Output done " + String.fromCharCode(96)],
+      ["open pipeline", "Get-ChildItem |"],
+      ["unfinished boolean expression", "$true -and"],
+      ["open array", "Write-Output a,"],
+      ["unfinished assignment", "$x ="],
+      ["open arithmetic expression", "Write-Output (1 +"],
+      ["unclosed string", 'Write-Output "unclosed'],
+      ["unclosed block", "if ($true) {"],
+    ].map(([name, script]) => [name, `Write-Output ('pi-' + 'ran'); ${script}`, 1, null, /pi-ran/]),
+    ["strict mode and native stderr", `Set-StrictMode -Version Latest; ${native(0)} 2>&1`, 0, /pi-native-progress/],
+  ];
+}
+
+test("PowerShell 5.1 and 7 agree on exit status over real Windows SSH", {
+  skip: liveHost && process.env.PI_WINDOWS_TEST_EXIT_MATRIX === "1" ? false
+    : "Set PI_WINDOWS_TEST_HOST and PI_WINDOWS_TEST_EXIT_MATRIX=1 to exercise both Windows engines",
+  timeout: 600_000,
+  concurrency: 3,
+}, async (t) => {
+  const target = { host: liveHost, user: process.env.PI_WINDOWS_TEST_USER };
+  const options = await liveOptions(t);
+  const portable = process.env.PI_WINDOWS_TEST_PWSH_HOME;
+  if (portable) {
+    const launch = options.spawnProcess;
+    // Use a portable install in the test account without changing the host's PATH.
+    options.spawnProcess = (command, args, settings) => {
+      const remote = args.at(-1);
+      const match = command === "ssh" && / -EncodedCommand (\S+)$/.exec(remote);
+      const script = match && Buffer.from(match[1], "base64").toString("utf16le");
+      if (script && script.includes("__PI_WIN_SHELL__")) {
+        const encoded = encodePowerShellCommand(`$env:ProgramFiles=${psSingleQuote(portable)}\n${script}`);
+        args = [...args.slice(0, -1), remote.slice(0, -match[1].length) + encoded];
+      }
+      return launch(command, args, settings);
+    };
+  }
+  const fixtureName = `status-${randomBytes(6).toString("hex")}.cmd`;
+  const fixturePath = `$path=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ${psSingleQuote("PiWindowsTools\\" + fixtureName)}`;
+  const batch = psSingleQuote("@echo off\r\necho pi-native-progress 1>&2\r\nexit /b %1\r\n");
+  const prep = await executeWindowsCommand({ ...target,
+    script: `${fixturePath}\n[IO.File]::WriteAllText($path,${batch},[Text.Encoding]::ASCII)\nWrite-Output $path` }, options);
+  const nativePath = prep.text.trim();
+  assert.ok(nativePath.endsWith("\\PiWindowsTools\\" + fixtureName), prep.text);
+  t.after(() => executeWindowsCommand({ ...target,
+    script: `${fixturePath}\nRemove-Item -LiteralPath $path -Force -ErrorAction Stop` }, options));
+
+  const cases = powershellStatusCases(nativePath);
+  const modes = ["inline", "staged", "desktop", "background", "session"];
+  await Promise.all(["powershell", "pwsh"].flatMap(shell => modes.map(mode =>
+    t.test(`${shell} / ${mode}`, { timeout: 240_000 }, async (group) => {
+      const context = { ...options, sessionStore: new Map() };
+      const call = (params) => executeWindowsCommand({ ...target, shell, ...params }, context);
+      let sessionId;
+      if (mode === "session") group.after(async () => {
+        await call({ session: true, session_action: "close" });
+        if (sessionId) await call({ job_action: "prune", job_id: sessionId, older_than: 0 });
+      });
+      for (const [label, command, status, textMatch, textAbsent] of cases) {
+        await group.test(label, async () => {
+          const script = mode === "staged" ? "# " + "staged ".repeat(300) + "\n" + command : command;
+          let result;
+          if (mode === "background") {
+            const job_id = `pi-${randomBytes(6).toString("hex")}`;
+            try {
+              const launch = await call({ script, job_id, mode: "background" });
+              assert.match(launch.details.windowsSsh.shell.version, shell === "pwsh" ? /^7\./ : /^5\.1\./);
+              const finished = await call({ job_id, job_action: "wait", wait_timeout: 12 });
+              assert.equal(finished.details.status, status ? "failed" : "completed", finished.text);
+              assert.equal(finished.details.exit_code, status);
+              if (textMatch || textAbsent) result = await call({ job_id, job_action: "output", max_bytes: 4096 });
+            } finally {
+              const pruned = await call({ job_id, job_action: "prune", older_than: 0 }).catch(() => null);
+              if (!pruned?.details.removed) {
+                await call({ job_id, job_action: "cancel" }).catch(() => {});
+                await call({ job_id, job_action: "prune", older_than: 0 });
+              }
+            }
+          } else {
+            try {
+              result = await call({ script, ...(mode === "desktop" ? { mode } : mode === "session" ? { session: true } : {}) });
+            } catch (error) {
+              if (!error.resultDetails?.shellExit) throw error;
+              result = { text: error.message, details: error.resultDetails };
+            }
+            const ssh = result.details.windowsSsh;
+            sessionId ??= ssh?.session_id;
+            assert.equal(ssh?.sshExit?.code, 0, result.text);
+            assert.equal(result.details.shellExit.code, status, result.text);
+            assert.match(ssh.shell.version, shell === "pwsh" ? /^7\./ : /^5\.1\./);
+            if (mode === "inline" || mode === "staged") assert.equal(ssh.transport.kind, mode);
+          }
+          if (textMatch) assert.match(result.text, textMatch);
+          if (textAbsent) assert.doesNotMatch(result.text, textAbsent);
+        });
+      }
+    }),
+  )));
 });
