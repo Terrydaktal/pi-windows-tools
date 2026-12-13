@@ -16,7 +16,7 @@ export const DEFAULT_WINDOWS_STAGE_DIR = "C:\\Temp\\pi";
 const INLINE_ENCODED_CHAR_LIMIT = 5500;
 const CLEANUP_TIMEOUT_SECONDS = 10;
 const TERM_GRACE_MS = 1000;
-const PIPE_DRAIN_MS = 100;
+const EXIT_PIPE_IDLE_MS = 100;
 const FORCE_SETTLE_GRACE_MS = 500;
 const CLEANUP_MARKER_START = "__PI_WIN_CLEANUP_JSON_START__";
 const CLEANUP_MARKER_END = "__PI_WIN_CLEANUP_JSON_END__";
@@ -882,6 +882,10 @@ export function defaultSpawnProcess(command, args, { signal, timeoutSeconds, idl
     const interrupt = (reason) => {
       if (outcome) return;
       outcome = reason;
+      if (exited) {
+        settleAfterExit();
+        return;
+      }
       clearTimers();
       killChild("SIGTERM");
       killTimer = setTimeout(() => killChild("SIGKILL"), TERM_GRACE_MS);
@@ -906,16 +910,19 @@ export function defaultSpawnProcess(command, args, { signal, timeoutSeconds, idl
     resetIdleTimer();
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
-    child.stdout?.on("data", (chunk) => {
+    const armDrainTimer = () => {
+      if (drainTimer) clearTimeout(drainTimer);
+      drainTimer = setTimeout(settleAfterExit, EXIT_PIPE_IDLE_MS);
+    };
+
+    const receive = (chunk, stream) => {
       if (settled) return;
-      resetIdleTimer();
-      onData?.(chunk, "stdout");
-    });
-    child.stderr?.on("data", (chunk) => {
-      if (settled) return;
-      resetIdleTimer();
-      onData?.(chunk, "stderr");
-    });
+      if (exited) armDrainTimer();
+      else resetIdleTimer();
+      onData?.(chunk, stream);
+    };
+    child.stdout?.on("data", (chunk) => receive(chunk, "stdout"));
+    child.stderr?.on("data", (chunk) => receive(chunk, "stderr"));
     child.stdout?.once("end", () => {
       stdoutEnded = true;
       maybeFinishDrain();
@@ -934,16 +941,17 @@ export function defaultSpawnProcess(command, args, { signal, timeoutSeconds, idl
       rejectPromise(error);
     });
 
-    // Listen to 'exit' (not 'close') so a detached OpenSSH ControlMaster [mux] holding
-    // stdout/stderr FDs over SCM_RIGHTS cannot deadlock completion after ssh exits.
+    // Drain inherited pipes while output arrives. The wall deadline still applies,
+    // and an idle handle releases the call even if 'close' never fires.
     child.once("exit", (code, exitSignal) => {
       exited = true;
+      if (idleTimer) clearTimeout(idleTimer);
       exitInfo = { exitCode: code, exitSignal: exitSignal ?? undefined };
       if (outcome || (stdoutEnded && stderrEnded)) {
         settleAfterExit();
         return;
       }
-      drainTimer = setTimeout(settleAfterExit, PIPE_DRAIN_MS);
+      armDrainTimer();
     });
   });
 }

@@ -43,6 +43,43 @@ test("headless execution reports byte streams, progress, and exit details", asyn
   assert.deepEqual(updates[1], { text: "date ", details: {} });
 });
 
+function inheritedPipeArgs(count) {
+  const writer = `
+let index = 0;
+const timer = setInterval(writeChunk, 35);
+function writeChunk() {
+  (index % 2 ? process.stderr : process.stdout).write(index + "\\n");
+  if (++index === 1) { process.send("ready"); process.disconnect(); }
+  if (index === ${count}) clearInterval(timer);
+}
+writeChunk();`;
+  return ["-e", `
+const {spawn} = require("node:child_process");
+const writer = spawn(process.execPath, ["-e", ${JSON.stringify(writer)}], {
+  detached: true, stdio: ["ignore", "inherit", "inherit", "ipc"]
+});
+writer.once("message", () => process.exit(0));`];
+}
+
+test("active inherited output drains after exit while the wall deadline still applies", async () => {
+  const collect = async (count, timeoutSeconds) => {
+    const chunks = [];
+    const result = await defaultSpawnProcess(process.execPath, inheritedPipeArgs(count), {
+      timeoutSeconds, onData: (chunk) => chunks.push(chunk),
+    });
+    const lines = Buffer.concat(chunks).toString().trim().split("\n").filter(Boolean).map(Number).sort((a, b) => a - b);
+    return { result, lines };
+  };
+  const complete = await collect(8, 4);
+  assert.equal(complete.result.outcome, "exited");
+  assert.deepEqual(complete.lines, [0, 1, 2, 3, 4, 5, 6, 7]);
+
+  const bounded = await collect(28, 0.4);
+  assert.equal(bounded.result.outcome, "timeout");
+  assert.equal(bounded.result.exitCode, 0, "the launcher must exit before the deadline");
+  assert.ok(bounded.lines.length > 0 && bounded.lines.length < 28);
+});
+
 test("default capture retains a bounded Unicode tail", async (t) => {
   const result = await executeWindowsCommand({ host, script: "Get-Date" }, {
     ...await fixture(t),
