@@ -66,7 +66,7 @@ Send the whole script in one tool call. In JSON, `\n` encodes a line break and `
 | `daemon` | In a detached Windows process with its native descendants tracked in a Windows job object. | Launchers that return while the process they started keeps running. The job stays running until its tracked children exit or you cancel it. |
 | `screenshot` | In the active logged-in Windows session. | Capture that desktop as a PNG. Pass the target with `mode: "screenshot"` and omit the script. |
 
-Pass exactly one of `script` or `script_file` when starting a command. Use `cwd` for its working directory on Windows. The default is `C:\Temp\pi`. Set `shell: "pwsh"` to run the script with PowerShell 7 if it is installed on the target.
+Pass exactly one of `script` or `script_file` when starting a command. Use `cwd` for its working directory on Windows. The default is `C:\Temp\pi`. The default shell is Windows PowerShell. Set `shell: "pwsh"` to require PowerShell 7, or `shell: "auto"` to prefer PowerShell 7 and fall back to Windows PowerShell. Discovery checks the target's `PATH` and standard installation directories. The result reports the executable and version in `details.windowsSsh.shell`.
 
 Start a long task with `mode: "background"` or a daemon with `mode: "daemon"`. Both return a `job_id`. Daemon mode starts on demand. Configure a Windows startup task separately if you need the process to relaunch after a reboot. Call `run_remote_windows_command` with the same `host` and one of these `job_action` values.
 

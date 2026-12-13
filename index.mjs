@@ -13,7 +13,8 @@ export const DEFAULT_WINDOWS_COPY_TIMEOUT_SECONDS = 60;
 export const MAX_WINDOWS_TIMEOUT_SECONDS = 600;
 export const DEFAULT_WINDOWS_STAGE_DIR = "C:\\Temp\\pi";
 
-const INLINE_ENCODED_CHAR_LIMIT = 5500;
+// Leave room for OpenSSH's outer cmd.exe invocation within its 8191-character limit.
+const INLINE_COMMAND_CHAR_LIMIT = 8000;
 const CLEANUP_TIMEOUT_SECONDS = 10;
 const TERM_GRACE_MS = 1000;
 const EXIT_PIPE_IDLE_MS = 100;
@@ -29,6 +30,9 @@ const STREAM_TAIL_BYTES = 50 * 1024;
 const SESSION_IDLE_MS = 120000;
 const WINDOWS_PRIVATE_DIR = "(Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PiWindowsTools')";
 const windowsSessions = new Map();
+const discoveredShells = new WeakMap();
+const SHELL_CACHE_MS = 60_000;
+const WINDOWS_POWERSHELL_BOOTSTRAP = "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
 
@@ -143,12 +147,13 @@ function validateTimeout(value, fallback, name) {
   return resolved;
 }
 
-function validateShellExecutable(shell) {
+function validateShellPreference(shell) {
   const resolved = shell ?? "powershell";
-  if (resolved === "powershell") return "powershell.exe";
-  if (resolved === "pwsh") return "pwsh.exe";
-  throw new Error("shell must be 'powershell' or 'pwsh'");
+  if (["powershell", "pwsh", "auto"].includes(resolved)) return resolved;
+  throw new Error("shell must be 'powershell', 'pwsh', or 'auto'");
 }
+
+const windowsExecutable = (path) => (/[ \t&()^]/.test(path) ? `"${path}"` : path);
 
 function validateMode(mode) {
   const resolved = mode ?? "headless";
@@ -1027,6 +1032,61 @@ async function runSimpleSubprocess(spawnProcess, command, args, timeoutSeconds, 
   };
 }
 
+async function discoverWindowsShell(target, preference, { spawnProcess, hostDefaults, signal, remainingTime }) {
+  let cache = hostDefaults && discoveredShells.get(hostDefaults);
+  if (hostDefaults && !cache) {
+    cache = new Map();
+    discoveredShells.set(hostDefaults, cache);
+  }
+  const key = JSON.stringify([target.host, target.user, target.port, preference]);
+  const previous = cache?.get(key);
+  if (previous && previous.expires > performance.now()) return previous.shell;
+
+  const probe = [
+    "$ErrorActionPreference='Stop'",
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
+    "function Find-Shell($name,$root,$relative){",
+    "  $found=(Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source",
+    "  if($found){return $found}",
+    "  if($root){$path=Join-Path $root $relative;if(Test-Path -LiteralPath $path -PathType Leaf){return $path}}",
+    "}",
+    "$path=$null;$version=$null",
+    ...(preference !== "powershell" ? ["$path=Find-Shell 'pwsh.exe' $env:ProgramFiles 'PowerShell\\7\\pwsh.exe'"] : []),
+    ...(preference !== "pwsh" ? ["if(!$path){$path=Find-Shell 'powershell.exe' $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'}"] : []),
+    "if($path){",
+    "  if($path -ieq (Join-Path $PSHOME 'powershell.exe')){$version=$PSVersionTable.PSVersion.ToString()}",
+    "  else{$version=& $path -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()';if($LASTEXITCODE -ne 0){throw 'PowerShell version probe failed'}}",
+    "}",
+    "Write-Output ('__PI_WIN_SHELL__'+(@{executable=$path;version=$version}|ConvertTo-Json -Compress))",
+  ].join("\n");
+  const encoded = encodePowerShellCommand(probe);
+  const run = (bootstrap) => runSimpleSubprocess(spawnProcess, "ssh", buildSshArgs({
+    ...target, remoteCommand: `${bootstrap} -NoProfile -NonInteractive -EncodedCommand ${encoded}`,
+  }), remainingTime(SSH_CONNECT_TIMEOUT_SECONDS), signal, 16 * 1024);
+
+  let reply = await run("powershell.exe");
+  if (reply.outcome === "exited" && reply.exitCode !== 0 && reply.exitCode !== 255) {
+    reply = await run(WINDOWS_POWERSHELL_BOOTSTRAP);
+  }
+  if (reply.outcome !== "exited" || reply.exitCode !== 0) {
+    const status = reply.exitCode === 255 ? sshFailureHint(target.user) : "Could not resolve PowerShell on the Windows host";
+    const sshExit = shellExitDetails(reply);
+    throw Object.assign(new Error([status, reply.stderr.trim()].filter(Boolean).join("\n")), {
+      resultDetails: { shellExit: { ...sshExit, code: null }, windowsSsh: { ...target, sshExit } },
+    });
+  }
+  const marker = /^__PI_WIN_SHELL__(.*)$/m.exec(reply.stdout);
+  if (!marker) throw new Error("Invalid Windows PowerShell discovery response");
+  const shell = JSON.parse(marker[1]);
+  if (shell?.executable === null) throw new Error(`PowerShell selection '${preference}' was not found on the Windows host`);
+  if (typeof shell?.executable !== "string" || !/^[a-z]:\\[^"%<>|?*\x00-\x1f]+\.exe$/i.test(shell.executable) || typeof shell.version !== "string" ||
+      !/^\d+(?:\.\d+)+(?:[-+][A-Za-z0-9.-]+)?$/.test(shell.version)) {
+    throw new Error("Invalid Windows PowerShell executable or version");
+  }
+  cache?.set(key, { shell, expires: performance.now() + SHELL_CACHE_MS });
+  return shell;
+}
+
 export function resolveTargetConnection(params, hostDefaults) {
   const host = validateNonEmptyLine(params?.host, "host", { forbidLeadingDash: true });
   const remembered = hostDefaults?.get(host);
@@ -1109,6 +1169,12 @@ function shellExitDetails({ exitCode, exitSignal, outcome }) {
       ? { timeoutKind: outcome === "idle_timeout" ? "idle" : "wall" }
       : {}),
   };
+}
+
+function sshFailureHint(user) {
+  return user === undefined
+    ? "SSH transport failed (exit code 255). Note: 'user' was omitted so SSH defaulted to your local Linux username; pass the Windows SSH username via 'user'."
+    : "SSH transport failed (exit code 255 — check host reachability, key auth, or username)";
 }
 
 async function fileInfo(path, readStat = stat) {
@@ -1342,7 +1408,7 @@ function decodeJobLog(page, offset, maxBytes) {
   return { text, next: offset + Buffer.byteLength(text), length: page.length };
 }
 
-async function windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess }) {
+async function windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess, resolveShell }) {
   const { job_action: action, job_id: jobId } = params;
   for (const name of ["script", "script_file", "cwd", "mode", "idle_timeout"]) {
     if (params[name] !== undefined) throw new Error(`${name} cannot be combined with job_action`);
@@ -1353,7 +1419,7 @@ async function windowsJobAction(params, { host, user, port, hostDefaults, signal
   if (params.wait_timeout !== undefined && action !== "wait") throw new Error("wait_timeout applies to job_action wait");
   const indexOptions = [params.job_limit, params.job_offset, params.older_than];
   if (action === "list" || action === "prune") {
-    return windowsJobIndex(params, { host, user, port }, { hostDefaults, signal, spawnProcess });
+    return windowsJobIndex(params, { host, user, port }, { hostDefaults, signal, spawnProcess, resolveShell });
   }
   if (indexOptions.some((value) => value !== undefined)) throw new Error("Job index options apply to list or prune");
   if (!JOB_ACTIONS.includes(action) || typeof jobId !== "string" || !/^pi-[a-f0-9]{12}$/.test(jobId)) {
@@ -1366,12 +1432,19 @@ async function windowsJobAction(params, { host, user, port, hostDefaults, signal
   if (!Number.isFinite(waitSeconds) || waitSeconds < 0 || waitSeconds > MAX_JOB_WAIT_SECONDS) {
     throw new Error(`wait_timeout must be between 0 and ${MAX_JOB_WAIT_SECONDS} seconds`);
   }
-  const shell = validateShellExecutable(params.shell);
+  const preference = validateShellPreference(params.shell);
   const timeout = validateTimeout(params.timeout, Math.max(DEFAULT_WINDOWS_TIMEOUT_SECONDS, waitSeconds + SSH_CONNECT_TIMEOUT_SECONDS + 2), "timeout");
+  const deadline = timeout > 0 ? performance.now() + timeout * 1000 : Infinity;
+  const remainingTime = (phaseLimit = Infinity) => {
+    const remaining = Math.min(phaseLimit, (deadline - performance.now()) / 1000);
+    if (remaining <= 0) throw new Error(`Windows job ${action} timed out`);
+    return Number.isFinite(remaining) ? remaining : 0;
+  };
+  const shell = await resolveShell({ host, user, port }, preference, { spawnProcess, hostDefaults, signal, remainingTime });
   const scriptPath = `${DEFAULT_WINDOWS_STAGE_DIR}\\bg-${jobId}.control.ps1`;
-  const remoteCommand = `${shell} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${scriptPath} ${action} ${outOffset} ${errOffset} ${maxBytes} ${waitSeconds}`;
+  const remoteCommand = `${windowsExecutable(shell.executable)} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${scriptPath} ${action} ${outOffset} ${errOffset} ${maxBytes} ${waitSeconds}`;
   const args = buildSshArgs({ host, user, port, remoteCommand });
-  const reply = await runSimpleSubprocess(spawnProcess, "ssh", args, timeout, signal, 128 * 1024);
+  const reply = await runSimpleSubprocess(spawnProcess, "ssh", args, remainingTime(), signal, 128 * 1024);
   if (reply.outcome !== "exited" || reply.exitCode !== 0) {
     throw new Error(`Windows job ${action} failed (${reply.outcome}${reply.exitCode == null ? "" : ` ${reply.exitCode}`}): ${reply.stderr.trim()}`);
   }
@@ -1393,7 +1466,7 @@ async function windowsJobAction(params, { host, user, port, hostDefaults, signal
   const content = [JSON.stringify(details)];
   if (out.text) content.push("[stdout]\n" + out.text);
   if (err.text) content.push("[stderr]\n" + err.text);
-  return { text: content.join("\n"), details };
+  return { text: content.join("\n"), details: { ...details, windowsSsh: { host, user, port, shell } } };
 }
 
 async function windowsJobIndex(params, target, options) {
@@ -1574,7 +1647,7 @@ function windowsSessionKey(target, shell) {
 }
 
 async function executeInWindowsSession({ target, shell, script, remoteCwd, settings, sessionStore, runId, reusedUser,
-  hostDefaults, createOutput, onUpdate, spawnProcess, controlBaseDir }) {
+  hostDefaults, createOutput, onUpdate, spawnProcess, controlBaseDir, resolveShell }) {
   const key = windowsSessionKey(target, shell);
   const instant = performance.now();
   const remaining = () => {
@@ -1583,7 +1656,7 @@ async function executeInWindowsSession({ target, shell, script, remoteCwd, setti
     if (seconds <= 0) throw new Error("Stateful Windows command timed out");
     return seconds;
   };
-  const options = { hostDefaults, createOutput, spawnProcess, controlBaseDir };
+  const options = { hostDefaults, createOutput, spawnProcess, controlBaseDir, resolveShell };
   const run = (params, extra = {}) => executeWindowsCommand({ ...target, shell, ...params }, { ...options, ...extra });
   let session = sessionStore.get(key);
   if (session?.busy) throw new Error("This Windows session is busy. Send stateful commands in sequence.");
@@ -1617,6 +1690,7 @@ async function executeInWindowsSession({ target, shell, script, remoteCwd, setti
       const launcher = await run({ job_id: session.id, mode: "daemon", script: windowsSessionWorker(), timeout: remaining() },
         { signal: settings.signal, waitForDaemonChildren: false });
       if (!["starting", "running"].includes(launcher.details.status)) throw new Error(launcher.text);
+      session.shell = launcher.details.windowsSsh.shell;
       session.started = true;
     }
 
@@ -1649,6 +1723,7 @@ async function executeInWindowsSession({ target, shell, script, remoteCwd, setti
       result.details.windowsSsh.session_id = session.id;
       result.details.windowsSsh.reusedSession = reused;
       result.details.windowsSsh.reusedUser = reusedUser;
+      result.details.windowsSsh.shell = session.shell;
       return result;
     } catch (error) {
       if (error.resultDetails?.shellExit?.outcome === "exited" && error.resultDetails.shellExit.code !== 255 &&
@@ -1656,6 +1731,7 @@ async function executeInWindowsSession({ target, shell, script, remoteCwd, setti
         error.resultDetails.windowsSsh.session_id = session.id;
         error.resultDetails.windowsSsh.reusedSession = reused;
         error.resultDetails.windowsSsh.reusedUser = reusedUser;
+        error.resultDetails.windowsSsh.shell = session.shell;
         throw error;
       }
       await session.close().catch(() => {});
@@ -1683,17 +1759,18 @@ export async function executeWindowsCommand(params, {
   unlinkTempFile = unlink,
   controlBaseDir = tmpdir(),
   hostDefaults,
+  resolveShell = discoverWindowsShell,
   sessionStore = windowsSessions,
   waitForDaemonChildren = true,
   makeRunId = () => `pi-${randomBytes(6).toString("hex")}`,
 } = {}) {
-  const { host, user, port, userExplicit, reusedUser } = resolveTargetConnection(params, hostDefaults);
+  const { host, user, port, reusedUser } = resolveTargetConnection(params, hostDefaults);
   if (signal?.aborted) throw new Error("Windows command aborted");
   const stateful = params?.session ?? false;
   if (typeof stateful !== "boolean") throw new Error("session must be a boolean");
   if (params?.job_action !== undefined) {
     if (stateful || params.session_action !== undefined) throw new Error("Session options cannot be combined with job_action");
-    return windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess });
+    return windowsJobAction(params, { host, user, port, hostDefaults, signal, spawnProcess, resolveShell });
   }
   if ([params?.stdout_offset, params?.stderr_offset, params?.max_bytes, params?.wait_timeout,
     params?.job_limit, params?.job_offset, params?.older_than].some((value) => value !== undefined)) {
@@ -1708,7 +1785,7 @@ export async function executeWindowsCommand(params, {
       !/^pi-[a-f0-9]{12}$/.test(requestedJob))) {
     throw new Error("To supply job_id without job_action, use mode 'background' or 'daemon' and a pi- identifier with 12 lowercase hex digits");
   }
-  const shellExe = validateShellExecutable(params?.shell);
+  const preference = validateShellPreference(params?.shell);
   if (params?.session_action !== undefined) {
     if (!stateful || params.session_action !== "close" || params.script !== undefined || params.script_file !== undefined) {
       throw new Error("To close a Windows session, use session true and session_action 'close' without a script");
@@ -1720,7 +1797,7 @@ export async function executeWindowsCommand(params, {
   }
   if (mode === "screenshot") {
     return captureWindowsDesktop(params, { target: { host, user, port }, controlBaseDir, makeRunId,
-      signal, hostDefaults, spawnProcess, createOutput, onUpdate, writeTempFile, unlinkTempFile });
+      signal, hostDefaults, spawnProcess, createOutput, onUpdate, writeTempFile, unlinkTempFile, resolveShell });
   }
   const remoteCwd = params?.cwd === undefined
     ? DEFAULT_WINDOWS_STAGE_DIR
@@ -1794,9 +1871,8 @@ export async function executeWindowsCommand(params, {
     ? buildHeadlessWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir })
     : null;
   const inlineEncoded = inlineWrapper ? encodePowerShellCommand(inlineWrapper) : null;
-  const useInline = inlineEncoded !== null && inlineEncoded.length <= INLINE_ENCODED_CHAR_LIMIT;
   const transport = {
-    kind: useInline ? "inline" : "staged",
+    kind: "staged",
     ...(inlineEncoded !== null ? { encodedCommandChars: inlineEncoded.length } : {}),
   };
   const windowsSsh = { host, user, port, mode, runId, reusedUser, transport, ...(detached ? { job_id: runId } : {}) };
@@ -1812,7 +1888,7 @@ export async function executeWindowsCommand(params, {
       return await operation();
     } catch (error) {
       if (error instanceof Error) {
-        error.resultDetails ??= { windowsSsh };
+        error.resultDetails = { ...error.resultDetails, windowsSsh: { ...windowsSsh, ...error.resultDetails?.windowsSsh } };
         if (detached && phase !== "cleanupMs" && !error.resultDetails.job_id) {
           const receipt = launchReceipt(phase === "executionMs" ? "unknown" : "not_launched");
           error.resultDetails = { ...error.resultDetails, ...receipt };
@@ -1825,17 +1901,27 @@ export async function executeWindowsCommand(params, {
     }
   };
 
+  const shell = await runTransport("resolveShellMs", () =>
+    resolveShell({ host, user, port }, preference, { spawnProcess, hostDefaults, signal, remainingTime }));
+  windowsSsh.shell = shell;
+  const shellExe = shell.executable;
+  const shellCommand = windowsExecutable(shellExe);
+  const inlineCommand = inlineEncoded === null ? null
+    : `${shellCommand} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${inlineEncoded}`;
+  const useInline = inlineCommand !== null && inlineCommand.length <= INLINE_COMMAND_CHAR_LIMIT;
+  if (useInline) transport.kind = "inline";
+
   const discardStagedWrapper = async () => {
     if (!wrapRemotePath) return;
     const cleanup = encodePowerShellCommand(`Remove-Item -LiteralPath ${psSingleQuote(wrapRemotePath)} -Force -EA 0`);
     const args = buildSshArgs({ host, user, port,
-      remoteCommand: `${shellExe} -NoProfile -NonInteractive -EncodedCommand ${cleanup}` });
+      remoteCommand: `${shellCommand} -NoProfile -NonInteractive -EncodedCommand ${cleanup}` });
     // Cleanup has its own short budget even when the caller cancelled the upload.
     await runTransport("cleanupMs", () => runSimpleSubprocess(spawnProcess, "ssh", args, CLEANUP_TIMEOUT_SECONDS)).catch(() => {});
   };
 
   if (useInline) {
-    remoteCommand = `${shellExe} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${inlineEncoded}`;
+    remoteCommand = inlineCommand;
   } else {
     const stagedWrapper = mode === "desktop"
       ? buildDesktopWrapper({ runId, script: scriptContent, cwd: remoteCwd, stageDir, timeoutSeconds, shellExe, selfDelete: true })
@@ -1851,7 +1937,7 @@ export async function executeWindowsCommand(params, {
     );
     const mkdirArgs = buildSshArgs({
       host, user, port,
-      remoteCommand: `${shellExe} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${mkdirEncoded}`,
+      remoteCommand: `${shellCommand} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${mkdirEncoded}`,
     });
     await runTransport("mkdirMs", async () => {
       const mkdirRes = await runSimpleSubprocess(spawnProcess, "ssh", mkdirArgs, remainingTime(SSH_CONNECT_TIMEOUT_SECONDS + 5), signal);
@@ -1889,7 +1975,7 @@ export async function executeWindowsCommand(params, {
       await unlinkTempFile(localTemp).catch(() => {});
       await rm(localDir, { recursive: true, force: true });
     }
-    remoteCommand = `${shellExe} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${wrapRemotePath}`;
+    remoteCommand = `${shellCommand} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${wrapRemotePath}`;
   }
   const sshArgs = buildSshArgs({ host, user, port, remoteCommand });
 
@@ -1956,7 +2042,7 @@ export async function executeWindowsCommand(params, {
       const cleanupEncoded = encodePowerShellCommand(buildCleanupScript({ runId, stageDir, wrapRemotePath }));
       const cleanupArgs = buildSshArgs({
         host, user, port,
-        remoteCommand: `${shellExe} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${cleanupEncoded}`,
+        remoteCommand: `${shellCommand} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${cleanupEncoded}`,
       });
       const cleanupRes = await runTransport("cleanupMs", () =>
         runSimpleSubprocess(spawnProcess, "ssh", cleanupArgs, CLEANUP_TIMEOUT_SECONDS));
@@ -2006,9 +2092,7 @@ export async function executeWindowsCommand(params, {
   } else if (outcome === "signaled") {
     status = `SSH terminated by signal ${exitSignal}`;
   } else if (code === 255) {
-    status = !userExplicit && user === undefined
-      ? "SSH transport failed (exit code 255). Note: 'user' was omitted so SSH defaulted to your local Linux username; pass the Windows SSH username via 'user'."
-      : "SSH transport failed (exit code 255 — check host reachability, key auth, or username)";
+    status = sshFailureHint(user);
   } else {
     rememberTargetConnection(hostDefaults, { host, user, port });
     status = `Windows command exited with code ${code}`;

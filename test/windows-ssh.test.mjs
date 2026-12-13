@@ -12,7 +12,10 @@ const success = { outcome: "exited", exitCode: 0 };
 async function fixture(t) {
   const path = await mkdtemp(join(tmpdir(), "winssh-test-"));
   t.after(() => rm(path, { recursive: true, force: true }));
-  return { controlBaseDir: path, cwd: path };
+  return {
+    controlBaseDir: path, cwd: path,
+    resolveShell: async () => ({ executable: "powershell.exe", version: "5.1.0" }),
+  };
 }
 
 test("headless execution reports byte streams, progress, and exit details", async (t) => {
@@ -78,6 +81,34 @@ test("active inherited output drains after exit while the wall deadline still ap
   assert.equal(bounded.result.outcome, "timeout");
   assert.equal(bounded.result.exitCode, 0, "the launcher must exit before the deadline");
   assert.ok(bounded.lines.length > 0 && bounded.lines.length < 28);
+});
+
+test("auto discovers a quoted PowerShell path through the system bootstrap and reuses it", async (t) => {
+  const options = await fixture(t);
+  const exe = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+  const calls = [];
+  const spawnProcess = async (_command, args, { onData }) => {
+    const remote = args.at(-1);
+    calls.push(remote);
+    if (calls.length <= 2) {
+      assert.match(remote, /-EncodedCommand /);
+      const probe = Buffer.from(remote.split(" ").at(-1), "base64").toString("utf16le");
+      assert.match(probe, /Get-Command -Name/);
+      assert.match(probe, /'pwsh\.exe' \$env:ProgramFiles/);
+      if (calls.length === 1) return { exitCode: 1, outcome: "exited" };
+      assert.match(remote, /^%SystemRoot%\\System32\\WindowsPowerShell\\/);
+      onData(Buffer.from("__PI_WIN_SHELL__" + JSON.stringify({ executable: exe, version: "7.6.10" }) + "\n"), "stdout");
+      return success;
+    }
+    assert.ok(remote.startsWith(`"${exe}" -NoProfile`));
+    return success;
+  };
+  const context = { ...options, resolveShell: undefined, spawnProcess, hostDefaults: new Map() };
+  for (let i = 0; i < 2; i++) {
+    const result = await executeWindowsCommand({ host, shell: "auto", script: "Get-Date" }, context);
+    assert.deepEqual(result.details.windowsSsh.shell, { executable: exe, version: "7.6.10" });
+  }
+  assert.equal(calls.length, 4);
 });
 
 test("default capture retains a bounded Unicode tail", async (t) => {
@@ -423,6 +454,7 @@ const liveHost = process.env.PI_WINDOWS_TEST_HOST;
 async function liveOptions(t) {
   return {
     ...await fixture(t),
+    resolveShell: undefined,
     hostDefaults: new Map(),
     spawnProcess: (command, args, settings) =>
       defaultSpawnProcess(command, ["-o", "StrictHostKeyChecking=yes", ...args], settings),
